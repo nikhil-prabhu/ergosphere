@@ -101,7 +101,8 @@ pub struct SessionDetails {
     pub totp: bool,
     pub sid: Option<String>,
     pub csrf: Option<String>,
-    pub validity: u64,
+    /// Session lifetime in seconds. Pi-hole reports `-1` when authentication fails.
+    pub validity: i64,
     pub message: Option<String>,
 }
 
@@ -148,7 +149,7 @@ impl fmt::Debug for SessionDetails {
             .field("totp", &self.totp)
             .field("sid", &self.sid.is_some().then(|| "***REDACTED***"))
             .field("csrf", &self.csrf.is_some().then(|| "***REDACTED***"))
-            .field("validity", &self.valid)
+            .field("validity", &self.validity)
             .field("message", &self.message)
             .finish()
     }

@@ -193,38 +193,62 @@ impl<Role> ApiClient<Role> {
             .send()
             .await?;
         let status = response.status();
-        let response = response.json::<ApiResponse<ApiSessionPayload>>().await?;
+        let body = response.bytes().await?;
+
+        // Error pages from proxies or a restarting FTL may not be JSON at all. Report the status code
+        // instead of an opaque decode error in that case.
+        let response = match serde_json::from_slice::<ApiResponse<ApiSessionPayload>>(&body) {
+            Ok(response) => response,
+            Err(_) if !status.is_success() => return Err(ApiError::UnexpectedStatusCode(status)),
+            Err(e) => return Err(ApiError::SerdeJSONError(e)),
+        };
 
         debug!(response = ?response, status = ?status, "Received response");
 
-        match &*response {
-            ApiResult::Success(payload) => {
-                debug!(
-                    valid = %payload.session.valid,
-                    totp = %payload.session.totp,
-                    validity = %payload.session.validity,
-                    "Authentication session fetched successfully",
-                );
+        let session = Self::session_from_auth_response(status, response)?;
 
-                let safety_buffer = 5; // Expire the token early, to account for network latency and processing time before the next call.
-                let lifetime =
-                    Duration::from_secs(payload.session.validity.saturating_sub(safety_buffer));
+        debug!(
+            valid = %session.valid,
+            totp = %session.totp,
+            validity = %session.validity,
+            "Authentication session fetched successfully",
+        );
 
-                self.session = Some(payload.session.clone());
-                self.token_expires_at = Some(Instant::now() + lifetime);
-                Ok(())
+        let safety_buffer = 5; // Expire the token early, to account for network latency and processing time before the next call.
+        let validity = u64::try_from(session.validity).unwrap_or(0);
+        let lifetime = Duration::from_secs(validity.saturating_sub(safety_buffer));
+
+        self.session = Some(session);
+        self.token_expires_at = Some(Instant::now() + lifetime);
+        Ok(())
+    }
+
+    /// Interprets a decoded `/auth` response, returning the session only if it is actually valid.
+    ///
+    /// Pi-hole answers a rejected login (e.g. a wrong password) with a *session* payload marked
+    /// `"valid": false` rather than an error payload, so a successful decode alone does not mean
+    /// that authentication succeeded.
+    fn session_from_auth_response(
+        status: StatusCode,
+        response: ApiResponse<ApiSessionPayload>,
+    ) -> Result<SessionDetails, ApiError> {
+        let message = match response.payload {
+            ApiResult::Success(payload) if payload.session.valid && status.is_success() => {
+                return Ok(payload.session);
             }
-            ApiResult::Failure(payload) => match status {
-                StatusCode::BAD_REQUEST => Err(ApiError::BadRequest(payload.error.message.clone())),
-                StatusCode::UNAUTHORIZED => {
-                    Err(ApiError::Unauthorized(payload.error.message.clone()))
-                }
-                StatusCode::TOO_MANY_REQUESTS => {
-                    Err(ApiError::TooManyRequests(payload.error.message.clone()))
-                }
-                status => Err(ApiError::UnexpectedStatusCode(status)),
-            },
-        }
+            ApiResult::Success(payload) => payload
+                .session
+                .message
+                .unwrap_or_else(|| "session is not valid".to_string()),
+            ApiResult::Failure(payload) => payload.error.message,
+        };
+
+        Err(match status {
+            StatusCode::BAD_REQUEST => ApiError::BadRequest(message),
+            StatusCode::TOO_MANY_REQUESTS => ApiError::TooManyRequests(message),
+            // A rejected login always means unauthorized, whatever status code it came with.
+            _ => ApiError::Unauthorized(message),
+        })
     }
 
     /// Checks if the authenticated session has expired.
@@ -237,6 +261,10 @@ impl<Role> ApiClient<Role> {
 
     /// Invalidates the currently active Pi-hole API session, if one exists.
     pub async fn invalidate_session(&mut self) -> Result<(), ApiError> {
+        if self.session.is_none() {
+            return Ok(());
+        }
+
         let auth_endpoint = self.base_url.join("auth/")?;
         let csrf_token = self.get_csrf_token()?;
 
@@ -398,5 +426,73 @@ impl ApiClient<Replica> {
 
         info!(node = %self.identifier(), "Gravity action triggered successfully");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(body: &str) -> ApiResponse<ApiSessionPayload> {
+        serde_json::from_str(body).expect("auth response should decode")
+    }
+
+    #[test]
+    fn wrong_password_is_unauthorized() {
+        // Verbatim Pi-hole v6 response to a wrong password.
+        let body = r#"{"session":{"valid":false,"totp":false,"sid":null,"validity":-1,"message":"password incorrect"},"took":0.035}"#;
+        let err = ApiClient::<Primary>::session_from_auth_response(
+            StatusCode::UNAUTHORIZED,
+            decode(body),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&err, ApiError::Unauthorized(msg) if msg == "password incorrect"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn correct_password_returns_session() {
+        let body = r#"{"session":{"valid":true,"totp":false,"sid":"sid","csrf":"csrf","validity":1800,"message":"password correct"},"took":0.036}"#;
+        let session =
+            ApiClient::<Primary>::session_from_auth_response(StatusCode::OK, decode(body)).unwrap();
+
+        assert!(session.valid);
+        assert_eq!(session.validity, 1800);
+        assert_eq!(session.csrf.as_deref(), Some("csrf"));
+    }
+
+    #[test]
+    fn invalid_session_without_message_is_unauthorized() {
+        let body = r#"{"session":{"valid":false,"totp":true,"sid":null,"validity":-1,"message":null},"took":0.01}"#;
+        let err = ApiClient::<Primary>::session_from_auth_response(
+            StatusCode::UNAUTHORIZED,
+            decode(body),
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, ApiError::Unauthorized(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn error_payload_maps_by_status() {
+        let body = r#"{"error":{"key":"bad_request","message":"No valid JSON payload found","hint":null},"took":0.003}"#;
+        let err =
+            ApiClient::<Primary>::session_from_auth_response(StatusCode::BAD_REQUEST, decode(body))
+                .unwrap_err();
+        assert!(
+            matches!(&err, ApiError::BadRequest(msg) if msg == "No valid JSON payload found"),
+            "got {err:?}"
+        );
+
+        let body = r#"{"error":{"key":"api_seats_exceeded","message":"API seats exceeded","hint":null},"took":0.003}"#;
+        let err = ApiClient::<Primary>::session_from_auth_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            decode(body),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ApiError::TooManyRequests(_)), "got {err:?}");
     }
 }
