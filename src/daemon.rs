@@ -4,7 +4,7 @@ use std::fmt::Display;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use bytes::Bytes;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info};
@@ -196,41 +196,47 @@ impl Daemon {
 
     /// Launches the persistent async block consumer loop.
     ///
+    /// Returns only when the daemon can no longer do its job: the startup authentication failed,
+    /// the filesystem watcher reported an error, or its channel closed. Errors in individual sync
+    /// cycles are logged and do not stop the loop. API sessions are invalidated on every exit path.
+    ///
     /// # Arguments
     ///
     /// * `force_sync` - Whether to forcefully run a synchronization first before starting the consumer loop.
-    pub async fn run(&mut self, force_sync: bool) {
+    pub async fn run(&mut self, force_sync: bool) -> anyhow::Result<()> {
+        let result = self.run_event_loop(force_sync).await;
+        self.shutdown().await;
+        result
+    }
+
+    /// The body of [`Daemon::run`], without the shutdown handling.
+    async fn run_event_loop(&mut self, force_sync: bool) -> anyhow::Result<()> {
         if force_sync {
             info!(force_sync = %force_sync, "Starting core event loop");
             if let Err(e) = self.run_once().await {
                 error!(error = %e, "Sync error");
             }
         } else {
-            if let Err(e) = self.authenticate_all_clients().await {
-                error!(error = %e, "Authentication failure");
-                self.shutdown().await;
-                return;
-            }
+            self.authenticate_all_clients().await?;
             let initial_hash = self.calculate_global_state_hash().await;
             self.last_known_hash = Some(initial_hash);
         }
 
-        while let Some(event) = self.event_receiver.recv().await {
-            match event {
-                WatcherEvent::StateChange(_events) => {
+        loop {
+            match self.event_receiver.recv().await {
+                Some(WatcherEvent::StateChange(_events)) => {
                     info!("Debounced state change detected. Executing pipeline...");
                     if let Err(e) = self.execute_sync_pipeline().await {
                         error!(error = %e, "Pipeline execution failure");
                     }
                 }
-                WatcherEvent::WatcherError(err) => {
-                    error!(error = %err, "Fatal error received from monitoring thread");
-                    break;
+                Some(WatcherEvent::WatcherError(err)) => {
+                    return Err(anyhow::Error::new(err)
+                        .context("Filesystem watcher reported a fatal error"));
                 }
+                None => bail!("Filesystem watcher channel closed unexpectedly"),
             }
         }
-
-        self.shutdown().await;
     }
 
     /// The core synchronization pipeline sequence mapped to reactive filesystem triggers.
@@ -350,5 +356,56 @@ impl Daemon {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::NodeSettings;
+    use crate::watcher::WatcherError;
+
+    /// A daemon whose nodes point at a closed local port, so every API call fails fast.
+    fn offline_daemon(event_receiver: mpsc::Receiver<WatcherEvent>) -> Daemon {
+        let unreachable = NodeSettings {
+            label: None,
+            url: "http://127.0.0.1:9".to_string(),
+            password: String::new(),
+        };
+        let mut config = AppConfig::default();
+        config.daemon.client_timeout_seconds = 1;
+        config.primary = unreachable.clone();
+        config.replicas = vec![unreachable];
+
+        Daemon::new(config, event_receiver).expect("daemon should build")
+    }
+
+    #[tokio::test]
+    async fn run_fails_on_watcher_error() {
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(WatcherEvent::WatcherError(WatcherError::ChannelSend))
+            .await
+            .unwrap();
+
+        // `force_sync` makes the initial sync failure non-fatal, so the loop is reached.
+        let err = offline_daemon(rx).run(true).await.unwrap_err();
+        assert!(err.to_string().contains("watcher"), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn run_fails_when_watcher_channel_closes() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+
+        let err = offline_daemon(rx).run(true).await.unwrap_err();
+        assert!(err.to_string().contains("closed"), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn run_fails_on_startup_auth_failure() {
+        let (_tx, rx) = mpsc::channel(1);
+
+        let err = offline_daemon(rx).run(false).await.unwrap_err();
+        assert!(err.to_string().contains("authenticate"), "got {err:?}");
     }
 }

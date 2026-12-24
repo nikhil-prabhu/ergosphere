@@ -173,7 +173,7 @@ async fn run_with_config(args: CliArgs, config: AppConfig) -> anyhow::Result<()>
                 let mut sigterm = signal(SignalKind::terminate())?;
 
                 tokio::select! {
-                    _ = daemon_engine.run(force_sync) => {}
+                    result = daemon_engine.run(force_sync) => result?,
                     _ = tokio::signal::ctrl_c() => {
                         info!("Received Ctrl+C. Shutting down daemon...");
                         daemon_engine.shutdown().await;
