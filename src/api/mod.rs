@@ -27,3 +27,14 @@ pub enum ApiError {
     #[error("Unknown error: {0}")]
     Error(#[from] Box<dyn error::Error + Send + Sync>),
 }
+
+impl ApiError {
+    /// Whether the node rejected the request's credentials or session (HTTP 401).
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(
+            self,
+            ApiError::Unauthorized(_)
+                | ApiError::UnexpectedStatusCode(reqwest::StatusCode::UNAUTHORIZED)
+        )
+    }
+}

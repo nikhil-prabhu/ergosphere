@@ -7,21 +7,75 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use tokio::sync::mpsc;
-use tracing::{debug, error, info};
+use tokio::time::Instant;
+use tracing::{debug, error, info, warn};
 
 use crate::api::client::{ApiClient, Primary, Replica};
 use crate::api::types::TeleporterImportOptions;
 use crate::config::AppConfig;
-use crate::consts::{PIHOLE_CONFIG_FILE, PIHOLE_GRAVITY_DB};
+use crate::consts::{
+    ERGOSPHERE_DAEMON_RETRY_INITIAL_SECONDS,
+    ERGOSPHERE_DAEMON_RETRY_MAX_SECONDS,
+    PIHOLE_CONFIG_FILE,
+    PIHOLE_GRAVITY_DB,
+};
 use crate::watcher::WatcherEvent;
 
 /// Orchestrates the event consumer runtime, linking filesystem triggers to network executions.
 pub struct Daemon {
     config: AppConfig,
     event_receiver: mpsc::Receiver<WatcherEvent>,
-    last_known_hash: Option<String>,
     primary_client: ApiClient<Primary>,
     replica_clients: Vec<ApiClient<Replica>>,
+    /// The state hash each replica was last successfully synced to, indexed like `replica_clients`.
+    /// `None` means the replica's state is unknown, so it must be synced.
+    replica_synced_hashes: Vec<Option<String>>,
+}
+
+/// Backoff state for re-running sync cycles that left replicas out of date.
+#[derive(Debug, Default)]
+struct RetryState {
+    /// Consecutive failed cycles. 0 means no retry is pending.
+    attempt: u32,
+    next_at: Option<Instant>,
+}
+
+impl RetryState {
+    /// Updates the backoff from the outcome of a sync cycle.
+    fn record(&mut self, result: anyhow::Result<()>) {
+        match result {
+            Ok(()) => {
+                if self.attempt > 0 {
+                    info!(
+                        attempts = self.attempt,
+                        "Retry succeeded. All replicas are synchronized"
+                    );
+                }
+                *self = Self::default();
+            }
+            Err(e) => {
+                self.attempt = self.attempt.saturating_add(1);
+                let delay = retry_delay(self.attempt);
+                self.next_at = Some(Instant::now() + delay);
+                error!(
+                    error = %format!("{e:#}"),
+                    attempt = self.attempt,
+                    retry_in_seconds = delay.as_secs(),
+                    "Sync incomplete. Scheduling retry",
+                );
+            }
+        }
+    }
+}
+
+/// The delay before the `attempt`-th consecutive retry (1-based). It doubles from
+/// `ERGOSPHERE_DAEMON_RETRY_INITIAL_SECONDS`, up to `ERGOSPHERE_DAEMON_RETRY_MAX_SECONDS`.
+fn retry_delay(attempt: u32) -> Duration {
+    let factor = 2u64.saturating_pow(attempt.saturating_sub(1));
+    let seconds = ERGOSPHERE_DAEMON_RETRY_INITIAL_SECONDS
+        .saturating_mul(factor)
+        .min(ERGOSPHERE_DAEMON_RETRY_MAX_SECONDS);
+    Duration::from_secs(seconds)
 }
 
 #[derive(Debug)]
@@ -76,12 +130,14 @@ impl Daemon {
             replica_clients.push(replica_client);
         }
 
+        let replica_synced_hashes = vec![None; replica_clients.len()];
+
         Ok(Self {
             config,
             event_receiver,
-            last_known_hash: None,
             primary_client,
             replica_clients,
+            replica_synced_hashes,
         })
     }
 
@@ -109,10 +165,13 @@ impl Daemon {
             .collect::<String>()
     }
 
-    /// Dedicated internal helper to authenticate all managed API clients at once.
-    async fn authenticate_all_clients(&mut self) -> anyhow::Result<()> {
-        info!("Authenticating clients...");
+    /// Authenticates the primary node client, unless it already holds a live session.
+    async fn ensure_primary_session(&mut self) -> anyhow::Result<()> {
+        if !self.primary_client.is_session_expired() {
+            return Ok(());
+        }
 
+        debug!(target = %self.primary_client.identifier(), "Authenticating primary node client");
         self.primary_client
             .authenticate(&self.config.primary.password)
             .await
@@ -121,21 +180,26 @@ impl Daemon {
                     "Failed to authenticate primary node client '{}'",
                     self.primary_client.identifier()
                 )
-            })?;
+            })
+    }
 
-        for (i, replica_conf) in self.config.replicas.iter().enumerate() {
-            self.replica_clients[i]
-                .authenticate(&replica_conf.password)
-                .await
-                .with_context(|| {
-                    format!(
-                        "Failed to authenticate replica node client '{}'",
-                        self.replica_clients[i].identifier(),
-                    )
-                })?;
+    /// Validates credentials at daemon startup. A primary failure is fatal. A replica failure is
+    /// only logged, because that replica re-authenticates on its next sync.
+    async fn authenticate_on_startup(&mut self) -> anyhow::Result<()> {
+        info!("Authenticating clients...");
+        self.ensure_primary_session().await?;
+
+        for (replica, replica_conf) in self.replica_clients.iter_mut().zip(&self.config.replicas) {
+            if let Err(e) = replica.authenticate(&replica_conf.password).await {
+                warn!(
+                    target = %replica.identifier(),
+                    error = %e,
+                    "Failed to authenticate replica node client. Retrying on its next sync",
+                );
+            }
         }
 
-        info!("Clients authenticated successfully");
+        info!("Authentication complete");
         Ok(())
     }
 
@@ -162,43 +226,19 @@ impl Daemon {
         }
     }
 
-    /// Runs the synchronization pipeline once, bypassing event gates, the debounce clock and state token checks.
+    /// Pushes the primary's state to every replica, whatever they were last synced to.
+    ///
+    /// Returns an error if the primary could not be read or any replica failed.
     pub async fn run_once(&mut self) -> anyhow::Result<()> {
-        self.authenticate_all_clients().await?;
-
-        let current_hash = self.calculate_global_state_hash().await;
-
-        info!(target = %self.primary_client.identifier(), "Downloading teleporter archive");
-        let archive = self
-            .primary_client
-            .download_teleporter_archive()
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to download teleporter bundle from primary node '{}'",
-                    self.primary_client.identifier()
-                )
-            })?;
-
-        info!(
-            target = %self.primary_client.identifier(),
-            bytes = %archive.len(),
-            "Teleporter archive downloaded successfully",
-        );
-
-        let sync_opts = self.config.get_teleporter_import_options();
-
-        self.replica_sync_loop(archive, &sync_opts).await;
-
-        self.last_known_hash = Some(current_hash);
-        Ok(())
+        self.replica_synced_hashes.fill(None);
+        self.sync_stale_replicas().await
     }
 
     /// Launches the persistent async block consumer loop.
     ///
     /// Returns only when the daemon can no longer do its job: the startup authentication failed,
-    /// the filesystem watcher reported an error, or its channel closed. Errors in individual sync
-    /// cycles are logged and do not stop the loop. API sessions are invalidated on every exit path.
+    /// the filesystem watcher reported an error, or its channel closed. Failed sync cycles are
+    /// logged and retried with backoff. API sessions are invalidated on every exit path.
     ///
     /// # Arguments
     ///
@@ -211,91 +251,97 @@ impl Daemon {
 
     /// The body of [`Daemon::run`], without the shutdown handling.
     async fn run_event_loop(&mut self, force_sync: bool) -> anyhow::Result<()> {
+        let mut retry = RetryState::default();
+
         if force_sync {
             info!(force_sync = %force_sync, "Starting core event loop");
-            if let Err(e) = self.run_once().await {
-                error!(error = %e, "Sync error");
-            }
+            retry.record(self.run_once().await);
         } else {
-            self.authenticate_all_clients().await?;
+            self.authenticate_on_startup().await?;
+            // Without a forced sync, assume the replicas already match the primary's current state.
             let initial_hash = self.calculate_global_state_hash().await;
-            self.last_known_hash = Some(initial_hash);
+            self.replica_synced_hashes.fill(Some(initial_hash));
         }
 
         loop {
-            match self.event_receiver.recv().await {
-                Some(WatcherEvent::StateChange(_events)) => {
-                    info!("Debounced state change detected. Executing pipeline...");
-                    if let Err(e) = self.execute_sync_pipeline().await {
-                        error!(error = %e, "Pipeline execution failure");
+            let retry_at = retry.next_at;
+            let retry_timer = async move {
+                match retry_at {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+
+            let result = tokio::select! {
+                event = self.event_receiver.recv() => match event {
+                    Some(WatcherEvent::StateChange(_events)) => {
+                        info!("Debounced state change detected. Executing pipeline...");
+                        self.sync_stale_replicas().await
                     }
+                    Some(WatcherEvent::WatcherError(err)) => {
+                        return Err(anyhow::Error::new(err)
+                            .context("Filesystem watcher reported a fatal error"));
+                    }
+                    None => bail!("Filesystem watcher channel closed unexpectedly"),
+                },
+                _ = retry_timer => {
+                    info!(attempt = retry.attempt, "Retrying sync for out-of-date replicas");
+                    self.sync_stale_replicas().await
                 }
-                Some(WatcherEvent::WatcherError(err)) => {
-                    return Err(anyhow::Error::new(err)
-                        .context("Filesystem watcher reported a fatal error"));
-                }
-                None => bail!("Filesystem watcher channel closed unexpectedly"),
-            }
+            };
+
+            retry.record(result);
         }
     }
 
-    /// The core synchronization pipeline sequence mapped to reactive filesystem triggers.
-    async fn execute_sync_pipeline(&mut self) -> anyhow::Result<()> {
+    /// Pushes the primary's current state to every replica not yet synced to it.
+    ///
+    /// Returns an error if the primary could not be read or any replica failed. Failed replicas
+    /// stay out of date, so the next cycle picks them up again.
+    async fn sync_stale_replicas(&mut self) -> anyhow::Result<()> {
         let current_hash = self.calculate_global_state_hash().await;
+        let stale: Vec<usize> = self
+            .replica_synced_hashes
+            .iter()
+            .enumerate()
+            .filter(|(_, synced)| synced.as_deref() != Some(current_hash.as_str()))
+            .map(|(index, _)| index)
+            .collect();
+
+        if stale.is_empty() {
+            info!("State unchanged. Skipping sync");
+            return Ok(());
+        }
+
         let sync_mode = if self.config.sync.full_sync {
             SyncMode::Full
         } else {
             SyncMode::Selective
         };
-        let replicas = self.replica_clients.len();
-
-        if Some(&current_hash) == self.last_known_hash.as_ref() {
-            info!("State unchanged. Skipping sync");
-            return Ok(());
-        }
-
-        let primary_expired = self.primary_client.is_session_expired();
-        let replica_expired = self
-            .replica_clients
-            .iter()
-            .any(ApiClient::<Replica>::is_session_expired);
-
-        if primary_expired || replica_expired {
-            debug!(
-                primary_expired = primary_expired,
-                replica_expired = replica_expired,
-                "At least one session appears stale. Refreshing sessions for all nodes"
-            );
-            self.authenticate_all_clients().await?;
-        }
-
-        let last_known_hash = self.last_known_hash.as_deref().unwrap_or("");
-        debug!(
-            old_state_token = %last_known_hash,
-            new_state_token = %current_hash,
-            "State content tokens differ",
-        );
+        debug!(new_state_token = %current_hash, "Replicas are behind the current state");
         info!(
             mode = %sync_mode,
-            replicas = %replicas,
-            "State change confirmed. Initializing sync",
+            stale = stale.len(),
+            replicas = self.replica_clients.len(),
+            "Initializing sync",
         );
+
+        self.ensure_primary_session().await?;
 
         info!(
-            target = self.primary_client.identifier(),
+            target = %self.primary_client.identifier(),
             "Downloading teleporter archive bundle"
         );
-        let archive = self
-            .primary_client
-            .download_teleporter_archive()
-            .await
-            .with_context(|| {
-                format!(
+        let archive = match self.primary_client.download_teleporter_archive().await {
+            Ok(archive) => archive,
+            Err(e) => {
+                self.primary_client.expire_session_if_rejected(&e);
+                return Err(anyhow::Error::new(e).context(format!(
                     "Failed to download teleporter bundle from primary node '{}'",
                     self.primary_client.identifier()
-                )
-            })?;
-
+                )));
+            }
+        };
         info!(
             target = %self.primary_client.identifier(),
             bytes = %archive.len(),
@@ -303,59 +349,78 @@ impl Daemon {
         );
 
         let sync_opts = self.config.get_teleporter_import_options();
+        let run_gravity = self.config.sync.run_gravity;
+        let mut failed = 0;
 
-        self.replica_sync_loop(archive, &sync_opts).await;
+        for &index in &stale {
+            let replica = &mut self.replica_clients[index];
+            let password = &self.config.replicas[index].password;
 
-        self.last_known_hash = Some(current_hash);
+            match Self::sync_replica(replica, password, archive.clone(), &sync_opts, run_gravity)
+                .await
+            {
+                Ok(()) => self.replica_synced_hashes[index] = Some(current_hash.clone()),
+                Err(e) => {
+                    error!(
+                        target = %replica.identifier(),
+                        error = %format!("{e:#}"),
+                        "Replica sync failed",
+                    );
+                    failed += 1;
+                }
+            }
+        }
+
+        if failed > 0 {
+            bail!(
+                "{failed} of {} replica(s) failed to synchronize",
+                stale.len()
+            );
+        }
 
         Ok(())
     }
 
-    /// Loops over the replica clients, uploading the teleporter archive and triggering gravity rebuilds sequentially.
-    async fn replica_sync_loop(&mut self, archive: Bytes, sync_opts: &TeleporterImportOptions) {
-        for replica in &self.replica_clients {
-            info!(target = %replica.identifier(), "Uploading teleporter archive bundle");
-
-            if let Err(e) = replica
-                .upload_teleporter_archive(archive.clone(), &sync_opts)
+    /// Brings one replica up to date: authenticates if needed, uploads the teleporter archive and
+    /// optionally runs gravity. Any failed step fails the whole replica, so it is retried.
+    async fn sync_replica(
+        replica: &mut ApiClient<Replica>,
+        password: &str,
+        archive: Bytes,
+        sync_opts: &TeleporterImportOptions,
+        run_gravity: bool,
+    ) -> anyhow::Result<()> {
+        if replica.is_session_expired() {
+            debug!(target = %replica.identifier(), "Authenticating replica node client");
+            replica
+                .authenticate(password)
                 .await
-            {
-                error!(
-                    target = %replica.identifier(),
-                    error = %e,
-                    "Failed to upload teleporter archive bundle",
-                );
-                continue;
-            }
-
-            let run_gravity = self.config.sync.run_gravity;
-            if !run_gravity {
-                info!(
-                    target = %replica.identifier(),
-                    run_gravity = self.config.sync.run_gravity,
-                    "Skipping gravity action"
-                );
-                continue;
-            }
-
-            info!(target = %replica.identifier(), run_gravity = run_gravity,  "Running gravity action");
-
-            match replica.trigger_gravity_rebuild().await {
-                Ok(_) => {
-                    info!(
-                        target = %replica.identifier(),
-                        "Replica is fully synchronized and up to date",
-                    )
-                }
-                Err(e) => {
-                    error!(
-                        target = %replica.identifier(),
-                        error = %e,
-                        "Failed to run gravity action",
-                    )
-                }
-            }
+                .context("Failed to authenticate replica node client")?;
         }
+
+        info!(target = %replica.identifier(), "Uploading teleporter archive bundle");
+        if let Err(e) = replica.upload_teleporter_archive(archive, sync_opts).await {
+            replica.expire_session_if_rejected(&e);
+            return Err(anyhow::Error::new(e).context("Failed to upload teleporter archive bundle"));
+        }
+
+        if !run_gravity {
+            info!(
+                target = %replica.identifier(),
+                run_gravity = run_gravity,
+                "Skipping gravity action"
+            );
+            return Ok(());
+        }
+
+        info!(target = %replica.identifier(), run_gravity = run_gravity, "Running gravity action");
+        if let Err(e) = replica.trigger_gravity_rebuild().await {
+            replica.expire_session_if_rejected(&e);
+            return Err(anyhow::Error::new(e).context("Failed to run gravity action"));
+        }
+
+        info!(target = %replica.identifier(), "Replica is fully synchronized and up to date");
+        Ok(())
     }
 }
 
@@ -399,6 +464,42 @@ mod tests {
 
         let err = offline_daemon(rx).run(true).await.unwrap_err();
         assert!(err.to_string().contains("closed"), "got {err:?}");
+    }
+
+    #[test]
+    fn retry_delay_doubles_up_to_the_cap() {
+        let secs = |attempt| retry_delay(attempt).as_secs();
+        assert_eq!(secs(1), ERGOSPHERE_DAEMON_RETRY_INITIAL_SECONDS);
+        assert_eq!(secs(2), ERGOSPHERE_DAEMON_RETRY_INITIAL_SECONDS * 2);
+        assert_eq!(secs(3), ERGOSPHERE_DAEMON_RETRY_INITIAL_SECONDS * 4);
+        assert_eq!(secs(20), ERGOSPHERE_DAEMON_RETRY_MAX_SECONDS);
+        assert_eq!(secs(u32::MAX), ERGOSPHERE_DAEMON_RETRY_MAX_SECONDS);
+    }
+
+    #[tokio::test]
+    async fn retry_state_backs_off_on_failure_and_resets_on_success() {
+        let mut retry = RetryState::default();
+        assert!(retry.next_at.is_none());
+
+        retry.record(Err(anyhow::anyhow!("replica down")));
+        assert_eq!(retry.attempt, 1);
+        assert!(retry.next_at.is_some());
+
+        retry.record(Err(anyhow::anyhow!("replica still down")));
+        assert_eq!(retry.attempt, 2);
+
+        retry.record(Ok(()));
+        assert_eq!(retry.attempt, 0);
+        assert!(retry.next_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn run_once_fails_and_leaves_replicas_stale_when_primary_is_unreachable() {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut daemon = offline_daemon(rx);
+
+        assert!(daemon.run_once().await.is_err());
+        assert!(daemon.replica_synced_hashes.iter().all(Option::is_none));
     }
 
     #[tokio::test]

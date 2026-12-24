@@ -259,6 +259,16 @@ impl<Role> ApiClient<Role> {
         }
     }
 
+    /// Marks the session as expired if `err` shows the node rejected it, so that the next call
+    /// re-authenticates instead of reusing a session the server no longer accepts (e.g. after an
+    /// FTL restart or a password change).
+    pub fn expire_session_if_rejected(&mut self, err: &ApiError) {
+        if err.is_unauthorized() {
+            debug!(target = %self.identifier(), "Session rejected by node. Re-authenticating on next call");
+            self.token_expires_at = None;
+        }
+    }
+
     /// Invalidates the currently active Pi-hole API session, if one exists.
     pub async fn invalidate_session(&mut self) -> Result<(), ApiError> {
         if self.session.is_none() {
