@@ -23,7 +23,9 @@ priority = "optional"
 assets = [
     ["target/release/ergosphere", "/usr/bin/ergosphere", "755"],
     ["LICENSE", "usr/share/doc/ergosphere/LICENSE"],
-    ["README.md", "usr/share/doc/ergosphere/README"]
+    ["README.md", "usr/share/doc/ergosphere/README"],
+    # Template config; files under /etc are conffiles, so local edits survive upgrades.
+    ["dist/config.toml", "etc/ergosphere/config.toml", "600"]
 ]
 maintainer-scripts = "dist/debian/"
 systemd-units = { unit-name = "ergosphere", unit-scripts = "dist/systemd", enable = true }
@@ -35,7 +37,9 @@ assets = [
     { source = "target/release/ergosphere", dest = "/usr/bin/ergosphere", mode = "755" },
     { source = "dist/systemd/ergosphere.service", dest = "/lib/systemd/system/ergosphere.service", mode = "644" },
     { source = "LICENSE", dest = "/usr/share/doc/ergosphere/LICENSE", doc = true },
-    { source = "README.md", dest = "/usr/share/doc/ergosphere/README", doc = true }
+    { source = "README.md", dest = "/usr/share/doc/ergosphere/README", doc = true },
+    # Template config, kept on upgrade once edited.
+    { source = "dist/config.toml", dest = "/etc/ergosphere/config.toml", mode = "600", config = "noreplace" }
 ]
 
 [profile.release]

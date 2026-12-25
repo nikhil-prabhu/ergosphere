@@ -1,0 +1,58 @@
+# ergosphere configuration
+#
+# Installed by the deb/rpm package as /etc/ergosphere/config.toml (mode 0600, owned by root).
+# The systemd unit reads it through `LoadCredential=`, so it can stay readable by root only even
+# though the daemon runs as an unprivileged dynamic user.
+#
+# Fill in the primary and replica URLs and passwords, then run:
+#   sudo systemctl restart ergosphere
+#
+# Every option can also be set through environment variables, e.g. ERGOSPHERE_PRIMARY__URL.
+
+[daemon]
+# Timeout (in seconds) for API requests to the Pi-hole nodes.
+client_timeout_seconds = 20
+# Skip TLS certificate verification (e.g. for self-signed certificates).
+client_skip_tls_verification = false
+# Quiet period (in seconds) used to group bursts of file changes into one sync.
+debounce_seconds = 3
+# The primary's Pi-hole directory, holding gravity.db and pihole.toml.
+watch_directory = "/etc/pihole"
+# IANA timezone for log timestamps, e.g. "Europe/Berlin". Defaults to $TZ, then UTC.
+# timezone = "UTC"
+
+[primary]
+# label = "pihole-primary"
+url = ""          # e.g. "http://192.168.0.2"
+password = ""     # web interface password or app password
+
+[[replicas]]
+# label = "pihole-replica1"
+url = ""          # e.g. "http://192.168.0.3"
+password = ""
+
+# Add one [[replicas]] section per replica.
+# [[replicas]]
+# label = "pihole-replica2"
+# url = "http://192.168.0.4"
+# password = ""
+
+[sync]
+# Run gravity on each replica after syncing.
+run_gravity = false
+# Sync every gravity table (groups, adlists, domains, clients) and the DHCP leases.
+# When true, the dhcp_leases and [sync.gravity] options below are ignored.
+full_sync = true
+# Also import the primary's pihole.toml, turning each replica into a clone of the primary:
+# passwords, listening interface, TLS, DHCP settings and local DNS records are all replaced.
+config = false
+dhcp_leases = true
+
+[sync.gravity]
+group = true
+adlist = true
+adlist_by_group = true
+domainlist = true
+domainlist_by_group = true
+client = true
+client_by_group = true

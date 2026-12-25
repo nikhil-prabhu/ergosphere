@@ -8,6 +8,9 @@ Type=simple
 ExecStart=/usr/bin/ergosphere sync --daemon --force-sync
 Restart=on-failure
 RestartSec=5s
+# Exit code 78 (EX_CONFIG) means the configuration is missing or incomplete. Restarting can't help
+# until it is fixed, so don't.
+RestartPreventExitStatus=78
 
 # Tell tracing-subscriber to omit terminal escape flags since journald captures plain strings
 Environment=NO_COLOR=1
@@ -18,6 +21,9 @@ Group=ergosphere
 DynamicUser=yes
 StateDirectory=ergosphere
 ConfigurationDirectory=ergosphere
+# The config file holds the Pi-hole passwords and stays readable by root only (mode 0600). systemd
+# hands the service a private copy in $CREDENTIALS_DIRECTORY, which ergosphere reads first.
+LoadCredential=config.toml:/etc/ergosphere/config.toml
 
 ProtectSystem=strict
 ProtectHome=true

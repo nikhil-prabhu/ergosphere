@@ -42,9 +42,7 @@
 //! ```
 
 use std::collections::BTreeMap;
-#[cfg(debug_assertions)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use config::{Config, ConfigError, Environment, File};
 use serde::de::{DeserializeOwned, Error};
@@ -58,6 +56,7 @@ use crate::consts::{
     ERGOSPHERE_CONFIG_FILE,
     ERGOSPHERE_DAEMON_CLIENT_TIMEOUT_SECONDS,
     ERGOSPHERE_DAEMON_DEBOUNCE_SECONDS,
+    ERGOSPHERE_SYSTEM_CONFIG_DIR,
     PIHOLE_CONFIG_DIR,
 };
 
@@ -136,6 +135,73 @@ impl SyncSettings {
     }
 }
 
+/// Configuration file locations, in order of precedence. The first one that exists is used.
+///
+/// 1. `$CREDENTIALS_DIRECTORY/config.toml`: systemd `LoadCredential=config.toml:<path>` hands a
+///    sandboxed service a private copy of a root-only file. This is how the packaged unit reads
+///    `/etc/ergosphere/config.toml`, which holds the Pi-hole passwords.
+/// 2. `$CONFIGURATION_DIRECTORY/config.toml`: systemd `ConfigurationDirectory=`.
+/// 3. The user's config directory, e.g. `~/.config/ergosphere/config.toml`.
+/// 4. `/etc/ergosphere/config.toml`.
+fn config_file_candidates() -> Vec<PathBuf> {
+    let env_dirs = |name: &str| {
+        std::env::var_os(name)
+            .map(|dirs| std::env::split_paths(&dirs).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+
+    let mut candidates: Vec<PathBuf> = env_dirs("CREDENTIALS_DIRECTORY")
+        .into_iter()
+        .chain(env_dirs("CONFIGURATION_DIRECTORY"))
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(ERGOSPHERE_CONFIG_FILE))
+        .collect();
+    candidates.extend(user_config_file());
+    candidates.push(Path::new(ERGOSPHERE_SYSTEM_CONFIG_DIR).join(ERGOSPHERE_CONFIG_FILE));
+
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|path| seen.insert(path.clone()));
+    candidates
+}
+
+/// Whether `path` is a systemd credential, i.e. a private copy of the real configuration file.
+fn is_systemd_credential(path: &Path) -> bool {
+    std::env::var_os("CREDENTIALS_DIRECTORY")
+        .is_some_and(|dir| !dir.is_empty() && path.starts_with(dir))
+}
+
+/// The per-user configuration file, e.g. `~/.config/ergosphere/config.toml`.
+fn user_config_file() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("ergosphere").join(ERGOSPHERE_CONFIG_FILE))
+}
+
+/// Writes a configuration blueprint with every option at its default.
+fn write_blueprint(path: &Path) -> std::io::Result<()> {
+    let toml_string =
+        toml::to_string_pretty(&AppConfig::default()).map_err(std::io::Error::other)?;
+    let header_comments = "# Ergosphere Configuration Profile\n# Customize settings below to \
+                           connect your primary and replica nodes.\n\n";
+
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, format!("{header_comments}{toml_string}"))
+}
+
+/// The error for when no configuration file exists and the environment alone is not enough.
+fn no_config_file_message(candidates: &[PathBuf], error: &ConfigError) -> String {
+    let searched = candidates
+        .iter()
+        .map(|path| format!("  - {}", path.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    format!(
+        "No configuration file found. Looked for:\n{searched}\nCreate one of these files, or \
+         configure ergosphere entirely through ERGOSPHERE_* environment variables. ({error})"
+    )
+}
+
 /// Custom deserializer for the `[[replicas]]` section of our config.
 ///
 /// This is required as a manual workaround because the `config` crate parses environment variable
@@ -193,45 +259,32 @@ impl AppConfig {
     /// on disk and exits safely to prevent accidental unconfigured pipeline runs.
     pub fn load() -> Result<Self, ConfigError> {
         #[allow(unused_mut)]
-        let mut local_dev_config_exists = false;
+        let mut local_dev_config: Option<PathBuf> = None;
         #[cfg(debug_assertions)]
         {
             if Path::new(ERGOSPHERE_CONFIG_FILE).exists() {
-                local_dev_config_exists = true;
+                local_dev_config = Some(PathBuf::from(ERGOSPHERE_CONFIG_FILE));
             }
         }
 
-        if let Some(mut config_dir) = dirs::config_dir() {
-            config_dir.push("ergosphere");
+        let candidates = config_file_candidates();
+        let config_file = candidates.iter().find(|path| path.is_file()).cloned();
 
-            if !config_dir.exists() {
-                let _ = std::fs::create_dir_all(&config_dir);
-            }
-
-            config_dir.push(ERGOSPHERE_CONFIG_FILE);
-
-            // Trigger generation and immediate exit only if no configuration source exists anywhere.
-            if !config_dir.exists() && !local_dev_config_exists {
-                let default_template = AppConfig::default();
-
-                if let Ok(toml_string) = toml::to_string_pretty(&default_template) {
-                    let header_comments = "# Ergosphere Configuration Profile\n# Customize \
-                                           settings below to connect your primary and replica \
-                                           nodes.\n\n";
-                    let finalized_file_content = format!("{header_comments}{toml_string}");
-
-                    if std::fs::write(&config_dir, finalized_file_content).is_ok() {
-                        println!(
-                            "Welcome to ergosphere!\n\n[+] Initialized new configuration \
-                             blueprint at: {}\n\nPlease modify this file with your actual \
-                             primary/replica Pi-hole parameters, \npasswords, and sync \
-                             constraints before restarting the daemon.\n",
-                            config_dir.display()
-                        );
-                        std::process::exit(0);
-                    }
-                }
-            }
+        // First run without any configuration: write a blueprint for the user to fill in, and exit.
+        // This fails where the user's config directory isn't writable (e.g. a sandboxed systemd
+        // service); loading then reports which files it looked for.
+        if config_file.is_none()
+            && local_dev_config.is_none()
+            && let Some(blueprint) = user_config_file()
+            && write_blueprint(&blueprint).is_ok()
+        {
+            println!(
+                "Welcome to ergosphere!\n\n[+] Initialized new configuration blueprint at: \
+                 {}\n\nPlease modify this file with your actual primary/replica Pi-hole \
+                 parameters, \npasswords, and sync constraints before restarting the daemon.\n",
+                blueprint.display()
+            );
+            std::process::exit(0);
         }
 
         let mut builder = Config::builder()
@@ -257,19 +310,13 @@ impl AppConfig {
             .set_default("sync.gravity.client", true)?
             .set_default("sync.gravity.client_by_group", true)?;
 
-        if let Some(mut config_dir) = dirs::config_dir() {
-            config_dir.push("ergosphere");
-            config_dir.push(ERGOSPHERE_CONFIG_FILE);
-
-            if config_dir.exists() {
-                builder = builder.add_source(File::from(config_dir));
-            }
+        if let Some(path) = &config_file {
+            builder = builder.add_source(File::from(path.clone()));
         }
 
         // Local override in dev profile (helpful for dev testing)
-        #[cfg(debug_assertions)]
-        if local_dev_config_exists {
-            builder = builder.add_source(File::with_name(ERGOSPHERE_CONFIG_FILE));
+        if let Some(path) = &local_dev_config {
+            builder = builder.add_source(File::from(path.clone()));
         }
 
         builder = builder.add_source(
@@ -278,11 +325,62 @@ impl AppConfig {
                 .separator("__"),
         );
 
-        let mut loaded_conf: Self = builder.build()?.try_deserialize()?;
+        let source = local_dev_config.as_deref().or(config_file.as_deref());
+        let mut loaded_conf: Self = match builder.build().and_then(Config::try_deserialize) {
+            Ok(loaded) => loaded,
+            // Without a file, the environment alone didn't provide a configuration. Say where we
+            // looked rather than only reporting the first missing field.
+            Err(e) if source.is_none() => {
+                return Err(ConfigError::Message(no_config_file_message(
+                    &candidates,
+                    &e,
+                )));
+            }
+            Err(e) => return Err(e),
+        };
+        loaded_conf.validate(source)?;
         loaded_conf.sync.apply_full_sync();
 
         debug!(config = ?loaded_conf, "Loaded configuration");
         Ok(loaded_conf)
+    }
+
+    /// Checks that the fields without usable defaults are filled in, e.g. in a freshly written
+    /// blueprint or a packaged template.
+    fn validate(&self, source: Option<&Path>) -> Result<(), ConfigError> {
+        let mut missing = Vec::new();
+
+        if self.primary.url.trim().is_empty() {
+            missing.push("primary.url".to_string());
+        }
+        if self.replicas.is_empty() {
+            missing.push("at least one [[replicas]] entry".to_string());
+        }
+        for (index, replica) in self.replicas.iter().enumerate() {
+            if replica.url.trim().is_empty() {
+                missing.push(format!("replicas[{index}].url"));
+            }
+        }
+
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let location = match source {
+            Some(path) if is_systemd_credential(path) => format!(
+                " in {} (a systemd credential: edit the file the unit's LoadCredential= points \
+                 at, by default {}/{})",
+                path.display(),
+                ERGOSPHERE_SYSTEM_CONFIG_DIR,
+                ERGOSPHERE_CONFIG_FILE,
+            ),
+            Some(path) => format!(" in {}", path.display()),
+            None => " (no configuration file found)".to_string(),
+        };
+        Err(ConfigError::Message(format!(
+            "Configuration is incomplete: {} not set{location}",
+            missing.join(", ")
+        )))
     }
 
     /// Helper utility to retrieve the Teleporter import options from the config file.
@@ -315,6 +413,62 @@ mod tests {
                 client_by_group: false,
             },
         }
+    }
+
+    fn node(url: &str) -> NodeSettings {
+        NodeSettings {
+            label: None,
+            url: url.to_string(),
+            password: String::new(),
+        }
+    }
+
+    #[test]
+    fn packaged_template_parses_and_is_reported_as_incomplete() {
+        let template: AppConfig = toml::from_str(include_str!("../dist/config.toml"))
+            .expect("dist/config.toml should match AppConfig");
+        assert!(!template.sync.config);
+        assert!(template.sync.full_sync);
+
+        let err = template
+            .validate(Some(Path::new("/etc/ergosphere/config.toml")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("primary.url") && err.contains("replicas[0].url"),
+            "got {err}"
+        );
+        assert!(err.contains("/etc/ergosphere/config.toml"), "got {err}");
+    }
+
+    #[test]
+    fn validate_accepts_a_complete_config() {
+        let config = AppConfig {
+            primary: node("http://192.168.0.2"),
+            replicas: vec![node("http://192.168.0.3"), node("http://192.168.0.4")],
+            ..AppConfig::default()
+        };
+        assert!(config.validate(None).is_ok());
+    }
+
+    #[test]
+    fn validate_names_each_missing_field() {
+        let config = AppConfig {
+            primary: node("http://192.168.0.2"),
+            replicas: vec![node("http://192.168.0.3"), node("  ")],
+            ..AppConfig::default()
+        };
+        let err = config.validate(None).unwrap_err().to_string();
+        assert!(err.contains("replicas[1].url"), "got {err}");
+        assert!(!err.contains("primary.url"), "got {err}");
+
+        let no_replicas = AppConfig {
+            primary: node("http://192.168.0.2"),
+            replicas: vec![],
+            ..AppConfig::default()
+        };
+        let err = no_replicas.validate(None).unwrap_err().to_string();
+        assert!(err.contains("at least one [[replicas]] entry"), "got {err}");
     }
 
     #[test]

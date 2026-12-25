@@ -18,7 +18,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 use crate::args::{CliArgs, Commands};
 use crate::config::AppConfig;
-use crate::consts::ERGOSPHERE_VERSION;
+use crate::consts::{ERGOSPHERE_EXIT_CONFIG, ERGOSPHERE_VERSION};
 use crate::daemon::Daemon;
 use crate::watcher::Watcher;
 
@@ -203,16 +203,18 @@ async fn run_with_config(args: CliArgs, config: AppConfig) -> anyhow::Result<()>
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args_res = CliArgs::try_parse();
-    let use_color = match &args_res {
-        Ok(parsed_args) => determine_color_usage(parsed_args.color),
-        Err(_) => determine_color_usage(None),
+    // Handle --help, --version and usage errors before touching the configuration, so they work
+    // even when it is missing or incomplete. clap prints these itself.
+    let args = match CliArgs::try_parse() {
+        Ok(valid_args) => valid_args,
+        Err(clap_error) => clap_error.exit(),
     };
+    let use_color = determine_color_usage(args.color);
     let config = match AppConfig::load() {
         Ok(conf) => conf,
         Err(e) => {
-            eprintln!("Fatal error loading configuration: {:?}", e);
-            return ExitCode::FAILURE;
+            eprintln!("Fatal error loading configuration: {e}");
+            return ExitCode::from(ERGOSPHERE_EXIT_CONFIG);
         }
     };
 
@@ -245,11 +247,6 @@ async fn main() -> ExitCode {
                 .add_directive("cookie_store=info".parse().expect("valid log directive")),
         )
         .init();
-
-    let args = match args_res {
-        Ok(valid_args) => valid_args,
-        Err(clap_error) => clap_error.exit(),
-    };
 
     if let Err(err) = run_with_config(args, config).await {
         error!(
