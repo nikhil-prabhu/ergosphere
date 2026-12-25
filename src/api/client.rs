@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use reqwest::{Client, StatusCode, multipart};
-use tracing::debug;
+use tracing::{debug, trace};
 use url::Url;
 
 use crate::api::ApiError;
@@ -426,7 +426,9 @@ impl ApiClient<Replica> {
     /// window can fail or be cut off by the restart. FTL's uptime resets on the restart, so it has
     /// restarted once its uptime is shorter than the time since `upload_started`.
     ///
-    /// Returns `Ok(true)` once the restart is observed, or `Ok(false)` if `timeout` passes first.
+    /// Returns how long after `upload_started` FTL was back, or `None` if `timeout` passed first.
+    /// While FTL is down the probes fail to connect. That is expected, so only the moment the API
+    /// becomes unreachable is logged at DEBUG. The individual probes are logged at TRACE.
     ///
     /// # Arguments
     ///
@@ -436,22 +438,35 @@ impl ApiClient<Replica> {
         &self,
         upload_started: Instant,
         timeout: Duration,
-    ) -> Result<bool, ApiError> {
+    ) -> Result<Option<Duration>, ApiError> {
         let info_endpoint = self.base_url.join("info/")?.join("ftl")?;
         let deadline = upload_started + timeout;
+        let mut unreachable = false;
 
         loop {
             match self.ftl_uptime(info_endpoint.clone()).await {
-                Ok(uptime) if uptime < upload_started.elapsed() => return Ok(true),
+                Ok(uptime) if uptime < upload_started.elapsed() => {
+                    return Ok(Some(upload_started.elapsed()));
+                }
                 Ok(uptime) => {
-                    debug!(target = %self.identifier(), uptime = ?uptime, "FTL has not restarted yet");
+                    trace!(target = %self.identifier(), uptime = ?uptime, "FTL has not restarted yet");
                 }
                 Err(e) if e.is_unauthorized() => return Err(e),
-                Err(e) => debug!(target = %self.identifier(), error = %e, "FTL is restarting"),
+                Err(e) if !unreachable => {
+                    unreachable = true;
+                    debug!(
+                        target = %self.identifier(),
+                        cause = %root_cause(&e),
+                        "Replica API unreachable while FTL restarts",
+                    );
+                }
+                Err(e) => {
+                    trace!(target = %self.identifier(), error = %e, "Replica API still unreachable")
+                }
             }
 
             if Instant::now() >= deadline {
-                return Ok(false);
+                return Ok(None);
             }
             tokio::time::sleep(RESTART_POLL_INTERVAL).await;
         }
@@ -553,6 +568,14 @@ impl ApiClient<Replica> {
     }
 }
 
+/// The innermost cause of an error, e.g. "Connection refused (os error 111)" rather than
+/// reqwest's generic "error sending request for url (…)".
+fn root_cause(err: &(dyn std::error::Error + 'static)) -> String {
+    std::iter::successors(Some(err), |err| err.source())
+        .last()
+        .map_or_else(|| err.to_string(), ToString::to_string)
+}
+
 /// Log target for live gravity output, so it can be enabled on its own, e.g.
 /// `RUST_LOG=info,ergosphere::gravity=debug`.
 const GRAVITY_LOG_TARGET: &str = "ergosphere::gravity";
@@ -651,6 +674,17 @@ mod tests {
         assert!(err.to_string().contains("Optimizing database"), "got {err}");
 
         assert!(parse_gravity_output("").is_err());
+    }
+
+    #[test]
+    fn root_cause_reports_the_innermost_error() {
+        let io = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "Connection refused");
+        let wrapped = ApiError::Error(Box::new(io));
+        // `ApiError::Error` displays as "Unknown error: …" and has the io error as its source.
+        assert_eq!(root_cause(&wrapped), "Connection refused");
+
+        let plain = ApiError::BadRequest("no source".to_string());
+        assert_eq!(root_cause(&plain), plain.to_string());
     }
 
     #[test]

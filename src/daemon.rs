@@ -523,8 +523,12 @@ impl Daemon {
             .wait_for_restart(upload_started, restart_timeout)
             .await
         {
-            Ok(true) => debug!(target = %replica.identifier(), "FTL restarted after the import"),
-            Ok(false) => warn!(
+            Ok(Some(back_after)) => debug!(
+                target = %replica.identifier(),
+                back_after_ms = back_after.as_millis(),
+                "FTL restarted after the import",
+            ),
+            Ok(None) => warn!(
                 target = %replica.identifier(),
                 timeout_seconds = restart_timeout.as_secs(),
                 "FTL did not restart after the import within the timeout. Continuing anyway",
