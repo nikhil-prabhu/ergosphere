@@ -357,7 +357,7 @@ impl ApiClient<Primary> {
             .await?;
         let status = response.status();
 
-        debug!(response = ?response, status = ?status, "Received response");
+        debug!(status = %status, content_length = ?response.content_length(), "Received response");
 
         if status.is_success() {
             debug!("Successfully downloaded teleporter archive");
@@ -406,7 +406,7 @@ impl ApiClient<Replica> {
             .await?;
         let status = response.status();
 
-        debug!(response = ?response, status = ?status, "Received response");
+        debug!(status = %status, content_length = ?response.content_length(), "Received response");
 
         if status.is_success() {
             return Ok(());
@@ -508,10 +508,14 @@ impl ApiClient<Replica> {
 
         debug!(endpoint = %gravity_endpoint, "Running gravity action");
 
-        let response = self
+        let mut response = self
             .http_client
             .post(gravity_endpoint)
             .query(&[("color", "false")])
+            // Pi-hole writes a stray JSON status line after the end of the chunked gravity response
+            // and keeps the connection open, which makes hyper drop the pooled connection with
+            // `UnexpectedMessage`. Don't reuse this connection.
+            .header(reqwest::header::CONNECTION, "close")
             .header("X-CSRF-TOKEN", &csrf_token)
             .timeout(Duration::from_secs(ERGOSPHERE_GRAVITY_TIMEOUT_SECONDS))
             .send()
@@ -525,32 +529,72 @@ impl ApiClient<Replica> {
             return Err(ApiError::UnexpectedStatusCode(status));
         }
 
-        let output = response.text().await?;
-        parse_gravity_output(&output)
+        // Log each line as it arrives, so long runs show their progress live. Chunks don't align
+        // with lines, so only complete lines are processed until the stream ends.
+        let identifier = self.identifier();
+        let mut output = GravityOutput::default();
+        let mut pending = Vec::new();
+        let mut log_line = |raw: &[u8]| {
+            if let Some(line) = output.push_line(&String::from_utf8_lossy(raw)) {
+                debug!(target: GRAVITY_LOG_TARGET, target = %identifier, "{line}");
+            }
+        };
+
+        while let Some(chunk) = response.chunk().await? {
+            pending.extend_from_slice(&chunk);
+            while let Some(newline) = pending.iter().position(|&byte| byte == b'\n') {
+                let line: Vec<u8> = pending.drain(..=newline).collect();
+                log_line(&line);
+            }
+        }
+        log_line(&pending);
+
+        output.finish()
     }
 }
 
-/// Interprets the output of a gravity run: an error unless it reports completion, otherwise the
-/// lines reporting failures.
-fn parse_gravity_output(output: &str) -> Result<Vec<String>, ApiError> {
-    let lines: Vec<&str> = output
-        .lines()
-        .map(clean_gravity_line)
-        .filter(|line| !line.is_empty())
-        .collect();
+/// Log target for live gravity output, so it can be enabled on its own, e.g.
+/// `RUST_LOG=info,ergosphere::gravity=debug`.
+const GRAVITY_LOG_TARGET: &str = "ergosphere::gravity";
 
-    if !lines.iter().any(|line| line.ends_with("Done.")) {
-        let last = lines.last().copied().unwrap_or("<no output>");
-        return Err(ApiError::Error(
-            format!("Gravity did not report completion. Last output: {last}").into(),
-        ));
+/// Accumulates the output of a gravity run, line by line.
+#[derive(Debug, Default)]
+struct GravityOutput {
+    completed: bool,
+    failures: Vec<String>,
+    last_line: Option<String>,
+}
+
+impl GravityOutput {
+    /// Records one raw line of output. Returns its cleaned text, or `None` for a blank line.
+    fn push_line(&mut self, raw: &str) -> Option<&str> {
+        let line = clean_gravity_line(raw);
+        if line.is_empty() {
+            return None;
+        }
+
+        if line.ends_with("Done.") {
+            self.completed = true;
+        }
+        if line.starts_with("[✗]") {
+            self.failures.push(line.to_string());
+        }
+        self.last_line = Some(line.to_string());
+        self.last_line.as_deref()
     }
 
-    Ok(lines
-        .into_iter()
-        .filter(|line| line.starts_with("[✗]"))
-        .map(str::to_string)
-        .collect())
+    /// Ends the run: an error unless gravity reported completion, otherwise the lines reporting
+    /// failures.
+    fn finish(self) -> Result<Vec<String>, ApiError> {
+        if !self.completed {
+            let last = self.last_line.as_deref().unwrap_or("<no output>");
+            return Err(ApiError::Error(
+                format!("Gravity did not report completion. Last output: {last}").into(),
+            ));
+        }
+
+        Ok(self.failures)
+    }
 }
 
 /// Reduces a line of gravity output to its final message. Gravity overwrites a progress message
@@ -566,6 +610,15 @@ mod tests {
 
     fn decode(body: &str) -> ApiResponse<ApiSessionPayload> {
         serde_json::from_str(body).expect("auth response should decode")
+    }
+
+    /// Feeds a complete gravity output through `GravityOutput`, one line at a time.
+    fn parse_gravity_output(output: &str) -> Result<Vec<String>, ApiError> {
+        let mut parsed = GravityOutput::default();
+        for line in output.lines() {
+            parsed.push_line(line);
+        }
+        parsed.finish()
     }
 
     #[test]

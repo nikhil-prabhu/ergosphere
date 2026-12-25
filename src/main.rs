@@ -220,7 +220,9 @@ async fn main() -> ExitCode {
     let mut log_level = EnvFilter::new("info");
     #[cfg(debug_assertions)]
     {
-        log_level = EnvFilter::new("debug");
+        // Debug ergosphere itself, but keep dependencies (hyper, rustls, cookie_store…) at info:
+        // their debug output is noisy and includes session cookies.
+        log_level = EnvFilter::new("info,ergosphere=debug");
     }
 
     let timer = ConfiguredTimeZoneTimer::new(config.daemon.timezone.as_deref());
@@ -235,7 +237,13 @@ async fn main() -> ExitCode {
                 .fmt_fields(ColoredFieldsFormatter),
         )
         .with(ErrorLayer::default())
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| log_level))
+        .with(
+            EnvFilter::try_from_default_env()
+                .unwrap_or(log_level)
+                // cookie_store logs every Set-Cookie header, i.e. live Pi-hole session IDs, at debug
+                // level. Cap it even when RUST_LOG asks for more.
+                .add_directive("cookie_store=info".parse().expect("valid log directive")),
+        )
         .init();
 
     let args = match args_res {
