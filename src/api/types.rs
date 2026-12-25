@@ -134,6 +134,19 @@ pub struct GravityImportOptions {
     pub client_by_group: bool,
 }
 
+/// The response from the `/info/ftl` endpoint, reduced to the fields we use.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FtlInfoPayload {
+    pub ftl: FtlInfo,
+}
+
+/// Runtime details of the FTL process.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FtlInfo {
+    /// Milliseconds since FTL (re)started. Pi-hole resets it on internal restarts.
+    pub uptime: f64,
+}
+
 impl fmt::Debug for ApiAuthPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApiAuthPayload")

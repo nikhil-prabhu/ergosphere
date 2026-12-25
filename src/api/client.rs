@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use reqwest::{Client, StatusCode, multipart};
-use tracing::{debug, info};
+use tracing::debug;
 use url::Url;
 
 use crate::api::ApiError;
@@ -15,10 +15,16 @@ use crate::api::types::{
     ApiResponse,
     ApiResult,
     ApiSessionPayload,
+    FtlInfoPayload,
     SessionDetails,
     TeleporterImportOptions,
 };
-use crate::consts::ERGOSPHERE_VERSION;
+use crate::consts::{ERGOSPHERE_GRAVITY_TIMEOUT_SECONDS, ERGOSPHERE_VERSION};
+
+/// How often to probe a restarting replica.
+const RESTART_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Timeout for a single probe of a restarting replica.
+const RESTART_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The primary Pi-hole node.
 pub struct Primary;
@@ -413,30 +419,145 @@ impl ApiClient<Replica> {
         Err(ApiError::UnexpectedStatusCode(status))
     }
 
-    /// Orders the replica node's FTL engine to instantly recompile its gravity database
-    /// tables from the newly synchronized adlist definitions.
-    pub async fn trigger_gravity_rebuild(&self) -> Result<(), ApiError> {
+    /// Waits until the replica's FTL has restarted after a Teleporter import.
+    ///
+    /// Pi-hole restarts FTL after every Teleporter import (even without `config`), shortly after
+    /// the import request returns. The API is briefly unreachable, and a request sent in that
+    /// window can fail or be cut off by the restart. FTL's uptime resets on the restart, so it has
+    /// restarted once its uptime is shorter than the time since `upload_started`.
+    ///
+    /// Returns `Ok(true)` once the restart is observed, or `Ok(false)` if `timeout` passes first.
+    ///
+    /// # Arguments
+    ///
+    /// * `upload_started` - When the import request was sent.
+    /// * `timeout` - How long after `upload_started` to keep waiting.
+    pub async fn wait_for_restart(
+        &self,
+        upload_started: Instant,
+        timeout: Duration,
+    ) -> Result<bool, ApiError> {
+        let info_endpoint = self.base_url.join("info/")?.join("ftl")?;
+        let deadline = upload_started + timeout;
+
+        loop {
+            match self.ftl_uptime(info_endpoint.clone()).await {
+                Ok(uptime) if uptime < upload_started.elapsed() => return Ok(true),
+                Ok(uptime) => {
+                    debug!(target = %self.identifier(), uptime = ?uptime, "FTL has not restarted yet");
+                }
+                Err(e) if e.is_unauthorized() => return Err(e),
+                Err(e) => debug!(target = %self.identifier(), error = %e, "FTL is restarting"),
+            }
+
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(RESTART_POLL_INTERVAL).await;
+        }
+    }
+
+    /// Fetches how long FTL has been running.
+    async fn ftl_uptime(&self, info_endpoint: Url) -> Result<Duration, ApiError> {
+        let csrf_token = self.get_csrf_token()?;
+        let response = self
+            .http_client
+            .get(info_endpoint)
+            .header("X-CSRF-TOKEN", csrf_token)
+            .timeout(RESTART_PROBE_TIMEOUT)
+            .send()
+            .await?;
+        let status = response.status();
+
+        if !status.is_success() {
+            if let Ok(resp) = response.json::<ApiResponse<ApiErrorPayload>>().await {
+                return Err(Self::map_error_response(status, resp));
+            }
+            return Err(ApiError::UnexpectedStatusCode(status));
+        }
+
+        let response = response.json::<ApiResponse<FtlInfoPayload>>().await?;
+        match &*response {
+            ApiResult::Success(payload)
+                if payload.ftl.uptime.is_finite() && payload.ftl.uptime >= 0.0 =>
+            {
+                Ok(Duration::from_secs_f64(payload.ftl.uptime / 1000.0))
+            }
+            ApiResult::Success(payload) => Err(ApiError::Error(
+                format!("Invalid FTL uptime: {}", payload.ftl.uptime).into(),
+            )),
+            ApiResult::Failure(payload) if payload.error.key == "unauthorized" => {
+                Err(ApiError::Unauthorized(payload.error.message.clone()))
+            }
+            ApiResult::Failure(payload) => {
+                Err(ApiError::Error(payload.error.message.clone().into()))
+            }
+        }
+    }
+
+    /// Runs gravity on the replica, rebuilding its gravity database from the synchronized
+    /// adlists, and waits for it to finish.
+    ///
+    /// Pi-hole streams the gravity output and answers HTTP 200 even when lists fail to download,
+    /// so the output is the only report. The run counts as complete once gravity prints its final
+    /// `Done.` line. Returns the lines reporting failures (e.g. unreachable lists), which do not
+    /// stop gravity from completing.
+    pub async fn run_gravity(&self) -> Result<Vec<String>, ApiError> {
         let gravity_endpoint = self.base_url.join("action/")?.join("gravity/")?;
         let csrf_token = self.get_csrf_token()?;
 
-        debug!(endpoint = %gravity_endpoint, "Triggering gravity action");
+        debug!(endpoint = %gravity_endpoint, "Running gravity action");
 
         let response = self
             .http_client
             .post(gravity_endpoint)
-            .query(&[("color", "false")]) // Disable ANSI colors since we skip logging outputs
+            .query(&[("color", "false")])
             .header("X-CSRF-TOKEN", &csrf_token)
+            .timeout(Duration::from_secs(ERGOSPHERE_GRAVITY_TIMEOUT_SECONDS))
             .send()
             .await?;
 
         let status = response.status();
         if !status.is_success() {
+            if let Ok(resp) = response.json::<ApiResponse<ApiErrorPayload>>().await {
+                return Err(Self::map_error_response(status, resp));
+            }
             return Err(ApiError::UnexpectedStatusCode(status));
         }
 
-        info!(node = %self.identifier(), "Gravity action triggered successfully");
-        Ok(())
+        let output = response.text().await?;
+        parse_gravity_output(&output)
     }
+}
+
+/// Interprets the output of a gravity run: an error unless it reports completion, otherwise the
+/// lines reporting failures.
+fn parse_gravity_output(output: &str) -> Result<Vec<String>, ApiError> {
+    let lines: Vec<&str> = output
+        .lines()
+        .map(clean_gravity_line)
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    if !lines.iter().any(|line| line.ends_with("Done.")) {
+        let last = lines.last().copied().unwrap_or("<no output>");
+        return Err(ApiError::Error(
+            format!("Gravity did not report completion. Last output: {last}").into(),
+        ));
+    }
+
+    Ok(lines
+        .into_iter()
+        .filter(|line| line.starts_with("[✗]"))
+        .map(str::to_string)
+        .collect())
+}
+
+/// Reduces a line of gravity output to its final message. Gravity overwrites a progress message
+/// with its result on the same line, separated by the "erase line" escape sequence `ESC [K`,
+/// even without colours.
+fn clean_gravity_line(line: &str) -> &str {
+    line.rsplit("\u{1b}[K").next().unwrap_or(line).trim()
 }
 
 #[cfg(test)]
@@ -445,6 +566,38 @@ mod tests {
 
     fn decode(body: &str) -> ApiResponse<ApiSessionPayload> {
         serde_json::from_str(body).expect("auth response should decode")
+    }
+
+    #[test]
+    fn gravity_output_with_done_is_complete_and_reports_failures() {
+        // Abridged real output (color=false) from Pi-hole v6.6.2 with one unreachable list.
+        let output = "  [i] Neutrino emissions detected...\u{1b}[K  [✓] Pulling blocklist source list into range\n\
+            \n\
+            \x20 [i] Target: http://10.255.255.1/slow.txt\n\
+            \x20 [i] Status: Pending...\u{1b}[K  [✗] Status: Retrieval failed (exit_code=28 Msg: Connection timed out after 10005 milliseconds)\n\
+            \x20 [✗] List download failed: no cached list available\n\
+            \x20 [i] Swapping databases...\u{1b}[K  [✓] Swapping databases\n\
+            \n\
+            \x20 [✓] Done.\n";
+
+        let failures = parse_gravity_output(output).unwrap();
+        assert_eq!(
+            failures,
+            [
+                "[✗] Status: Retrieval failed (exit_code=28 Msg: Connection timed out after 10005 \
+                 milliseconds)",
+                "[✗] List download failed: no cached list available",
+            ]
+        );
+    }
+
+    #[test]
+    fn gravity_output_without_done_is_an_error() {
+        let output = "  [i] Optimizing database...\u{1b}[K  [✓] Optimizing database\n";
+        let err = parse_gravity_output(output).unwrap_err();
+        assert!(err.to_string().contains("Optimizing database"), "got {err}");
+
+        assert!(parse_gravity_output("").is_err());
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::config::AppConfig;
 use crate::consts::{
     ERGOSPHERE_DAEMON_RETRY_INITIAL_SECONDS,
     ERGOSPHERE_DAEMON_RETRY_MAX_SECONDS,
+    ERGOSPHERE_REPLICA_RESTART_TIMEOUT_SECONDS,
     PIHOLE_CONFIG_FILE,
     PIHOLE_GRAVITY_DB,
 };
@@ -508,9 +509,31 @@ impl Daemon {
         let replica = &mut node.client;
 
         info!(target = %replica.identifier(), "Uploading teleporter archive bundle");
+        let upload_started = std::time::Instant::now();
         if let Err(e) = replica.upload_teleporter_archive(archive, sync_opts).await {
             replica.expire_session_if_rejected(&e);
             return Err(anyhow::Error::new(e).context("Failed to upload teleporter archive bundle"));
+        }
+
+        // Pi-hole restarts FTL after every import. Don't report the replica as synced, or send it
+        // anything else, until it is back.
+        debug!(target = %replica.identifier(), "Waiting for FTL to restart after the import");
+        let restart_timeout = Duration::from_secs(ERGOSPHERE_REPLICA_RESTART_TIMEOUT_SECONDS);
+        match replica
+            .wait_for_restart(upload_started, restart_timeout)
+            .await
+        {
+            Ok(true) => debug!(target = %replica.identifier(), "FTL restarted after the import"),
+            Ok(false) => warn!(
+                target = %replica.identifier(),
+                timeout_seconds = restart_timeout.as_secs(),
+                "FTL did not restart after the import within the timeout. Continuing anyway",
+            ),
+            Err(e) => {
+                replica.expire_session_if_rejected(&e);
+                return Err(anyhow::Error::new(e)
+                    .context("Failed to wait for FTL to restart after the import"));
+            }
         }
 
         if !run_gravity {
@@ -523,9 +546,16 @@ impl Daemon {
         }
 
         info!(target = %replica.identifier(), run_gravity = run_gravity, "Running gravity action");
-        if let Err(e) = replica.trigger_gravity_rebuild().await {
-            replica.expire_session_if_rejected(&e);
-            return Err(anyhow::Error::new(e).context("Failed to run gravity action"));
+        match replica.run_gravity().await {
+            Ok(failures) => {
+                for failure in failures {
+                    warn!(target = %replica.identifier(), output = %failure, "Gravity reported a failure");
+                }
+            }
+            Err(e) => {
+                replica.expire_session_if_rejected(&e);
+                return Err(anyhow::Error::new(e).context("Failed to run gravity action"));
+            }
         }
 
         info!(target = %replica.identifier(), "Replica is fully synchronized and up to date");
