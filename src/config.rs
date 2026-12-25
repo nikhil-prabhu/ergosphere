@@ -36,6 +36,7 @@
 //! adlist = true
 //! adlist_by_group = true
 //! domainlist = true
+//! domainlist_by_group = true
 //! client = true
 //! client_by_group = true
 //! ```
@@ -108,15 +109,31 @@ pub struct SyncSettings {
     /// Whether to run the gravity update action on the replica node after synchronization.
     #[default = false]
     pub run_gravity: bool,
-    /// Synchronize everything (i.e. enable all Teleporter import options).
-    /// If `true` overrides all other sync options.
+    /// Synchronize all gravity tables and the DHCP leases. If `true`, overrides `dhcp_leases`
+    /// and every `gravity` option. Does not affect `config`.
     #[default = true]
     pub full_sync: bool,
-    #[default = true]
+    /// Also import the primary's `pihole.toml`, turning each replica into a clone of the primary.
+    ///
+    /// Pi-hole's Teleporter import replaces the replica's whole configuration: passwords,
+    /// listening interface, TLS, webserver domain, DHCP settings and local DNS records. Only
+    /// settings pinned with `FTLCONF_*` environment variables survive. Off by default.
+    #[default = false]
     pub config: bool,
     #[default = true]
     pub dhcp_leases: bool,
     pub gravity: GravityImportOptions,
+}
+
+impl SyncSettings {
+    /// When `full_sync` is set, turns on the DHCP leases and every gravity import option.
+    /// `config` is left as configured: cloning the primary's `pihole.toml` is always opt-in.
+    fn apply_full_sync(&mut self) {
+        if self.full_sync {
+            self.dhcp_leases = true;
+            self.gravity = GravityImportOptions::default();
+        }
+    }
 }
 
 /// Custom deserializer for the `[[replicas]]` section of our config.
@@ -230,7 +247,7 @@ impl AppConfig {
             .set_default("daemon.watch_directory", String::from(PIHOLE_CONFIG_DIR))?
             .set_default("sync.run_gravity", false)?
             .set_default("sync.full_sync", true)?
-            .set_default("sync.config", true)?
+            .set_default("sync.config", false)?
             .set_default("sync.dhcp_leases", true)?
             .set_default("sync.gravity.group", true)?
             .set_default("sync.gravity.adlist", true)?
@@ -262,12 +279,7 @@ impl AppConfig {
         );
 
         let mut loaded_conf: Self = builder.build()?.try_deserialize()?;
-
-        if loaded_conf.sync.full_sync {
-            loaded_conf.sync.config = true;
-            loaded_conf.sync.dhcp_leases = true;
-            loaded_conf.sync.gravity = GravityImportOptions::default();
-        }
+        loaded_conf.sync.apply_full_sync();
 
         debug!(config = ?loaded_conf, "Loaded configuration");
         Ok(loaded_conf)
@@ -280,5 +292,70 @@ impl AppConfig {
             dhcp_leases: self.sync.dhcp_leases,
             gravity: self.sync.gravity.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn selective(config: bool) -> SyncSettings {
+        SyncSettings {
+            run_gravity: false,
+            full_sync: false,
+            config,
+            dhcp_leases: false,
+            gravity: GravityImportOptions {
+                group: false,
+                adlist: true,
+                adlist_by_group: false,
+                domainlist: false,
+                domainlist_by_group: false,
+                client: false,
+                client_by_group: false,
+            },
+        }
+    }
+
+    #[test]
+    fn config_import_is_off_by_default() {
+        let sync = SyncSettings::default();
+        assert!(sync.full_sync);
+        assert!(!sync.config);
+        assert!(!AppConfig::default().get_teleporter_import_options().config);
+    }
+
+    #[test]
+    fn full_sync_enables_gravity_and_leases_but_not_config() {
+        let mut sync = SyncSettings {
+            full_sync: true,
+            ..selective(false)
+        };
+        sync.apply_full_sync();
+
+        assert!(sync.dhcp_leases);
+        assert!(sync.gravity.group && sync.gravity.domainlist && sync.gravity.client_by_group);
+        assert!(!sync.config);
+    }
+
+    #[test]
+    fn full_sync_keeps_an_explicit_config_opt_in() {
+        let mut sync = SyncSettings {
+            full_sync: true,
+            ..selective(true)
+        };
+        sync.apply_full_sync();
+
+        assert!(sync.config);
+    }
+
+    #[test]
+    fn selective_sync_is_left_untouched() {
+        let mut sync = selective(false);
+        sync.apply_full_sync();
+
+        assert!(!sync.dhcp_leases);
+        assert!(sync.gravity.adlist);
+        assert!(!sync.gravity.group);
     }
 }

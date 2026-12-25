@@ -26,8 +26,10 @@ password = "password"
 [sync]
 run_gravity = true
 full_sync = true
-# The following options are only relevant if full_sync is false, but are included here for completeness.
-config = true
+# Importing the primary's pihole.toml clones it onto the replica (passwords, interface, TLS, DHCP, local DNS records).
+# It is independent of full_sync and off by default.
+config = false
+# The following option is only relevant if full_sync is false, but is included here for completeness.
 dhcp_leases = true
 
 [sync.gravity]

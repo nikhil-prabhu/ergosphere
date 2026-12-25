@@ -109,7 +109,7 @@ pub struct SessionDetails {
 /// Import options for the `/teleporter` endpoint.
 #[derive(SmartDefault, Debug, Clone, Serialize, Deserialize)]
 pub struct TeleporterImportOptions {
-    #[default = true]
+    #[default = false]
     pub config: bool,
     #[default = true]
     pub dhcp_leases: bool,
