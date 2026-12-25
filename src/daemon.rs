@@ -26,10 +26,109 @@ pub struct Daemon {
     config: AppConfig,
     event_receiver: mpsc::Receiver<WatcherEvent>,
     primary_client: ApiClient<Primary>,
-    replica_clients: Vec<ApiClient<Replica>>,
-    /// The state hash each replica was last successfully synced to, indexed like `replica_clients`.
-    /// `None` means the replica's state is unknown, so it must be synced.
-    replica_synced_hashes: Vec<Option<String>>,
+    replicas: Vec<ReplicaNode>,
+}
+
+/// A replica node and what the daemon knows about it.
+struct ReplicaNode {
+    client: ApiClient<Replica>,
+    /// The replica's password from the ergosphere config.
+    password: String,
+    /// The state hash this replica was last successfully synced to. `None` means its state is
+    /// unknown, so it must be synced.
+    synced_hash: Option<String>,
+    /// Whether the replica last accepted the primary's password instead of its own. See
+    /// [`ReplicaNode::authenticate`].
+    uses_primary_password: bool,
+}
+
+impl ReplicaNode {
+    /// Authenticates the replica.
+    ///
+    /// `primary_password` is given only when config sync is enabled. A Teleporter import with
+    /// `config` enabled replaces the replica's `pihole.toml` with the primary's, including its
+    /// password hashes, so after the first sync the replica expects the primary's password (unless
+    /// the replica pins its own, e.g. via `FTLCONF_webserver_api_password`). A rejected login is
+    /// therefore retried with the primary's password, and whichever password worked is tried first
+    /// next time.
+    async fn authenticate(&mut self, primary_password: Option<&str>) -> anyhow::Result<()> {
+        let candidates =
+            password_candidates(&self.password, primary_password, self.uses_primary_password);
+        let mut rejection = None;
+
+        for (password, is_primary) in candidates {
+            debug!(
+                target = %self.client.identifier(),
+                primary_password = is_primary,
+                "Authenticating replica node client"
+            );
+            match self.client.authenticate(password).await {
+                Ok(()) => {
+                    if is_primary && !self.uses_primary_password {
+                        warn!(
+                            target = %self.client.identifier(),
+                            "Replica rejected its configured password but accepted the primary's. \
+                             Syncing config (sync.config) copies the primary's password to the \
+                             replica. Set this replica's password to the primary's in the \
+                             ergosphere config to skip the failed login attempt",
+                        );
+                    } else if !is_primary && self.uses_primary_password {
+                        info!(
+                            target = %self.client.identifier(),
+                            "Replica accepted its configured password again"
+                        );
+                    }
+                    self.uses_primary_password = is_primary;
+                    return Ok(());
+                }
+                Err(e) if e.is_unauthorized() => rejection = Some(e),
+                Err(e) => {
+                    return Err(
+                        anyhow::Error::new(e).context("Failed to authenticate replica node client")
+                    );
+                }
+            }
+        }
+
+        let context = if primary_password.is_some_and(|primary| primary != self.password) {
+            "Replica rejected both its configured password and the primary's password"
+        } else {
+            "Failed to authenticate replica node client"
+        };
+        let rejection = rejection.expect("there is always at least one password candidate");
+        Err(anyhow::Error::new(rejection).context(context))
+    }
+}
+
+/// The primary's password, offered to replicas as a login fallback only when config sync is
+/// enabled (see [`ReplicaNode::authenticate`]). Without config sync the replica never received
+/// the primary's password hash, so sending it the primary's password would only leak it.
+fn replica_password_fallback(config: &AppConfig) -> Option<&str> {
+    config
+        .sync
+        .config
+        .then_some(config.primary.password.as_str())
+}
+
+/// The passwords to try when logging in to a replica, in order, each flagged with whether it is
+/// the primary's password. The primary's password is a candidate only when given and different
+/// from the replica's own, and comes first when `prefer_primary` is set.
+fn password_candidates<'a>(
+    own: &'a str,
+    primary: Option<&'a str>,
+    prefer_primary: bool,
+) -> Vec<(&'a str, bool)> {
+    let mut candidates = vec![(own, false)];
+
+    if let Some(primary) = primary.filter(|primary| *primary != own) {
+        if prefer_primary {
+            candidates.insert(0, (primary, true));
+        } else {
+            candidates.push((primary, true));
+        }
+    }
+
+    candidates
 }
 
 /// Backoff state for re-running sync cycles that left replicas out of date.
@@ -113,7 +212,7 @@ impl Daemon {
             )
         })?;
 
-        let mut replica_clients = Vec::new();
+        let mut replicas = Vec::new();
         for replica_conf in &config.replicas {
             let replica_client = ApiClient::<Replica>::new(
                 &replica_conf.url,
@@ -127,17 +226,19 @@ impl Daemon {
                     replica_conf.url
                 )
             })?;
-            replica_clients.push(replica_client);
+            replicas.push(ReplicaNode {
+                client: replica_client,
+                password: replica_conf.password.clone(),
+                synced_hash: None,
+                uses_primary_password: false,
+            });
         }
-
-        let replica_synced_hashes = vec![None; replica_clients.len()];
 
         Ok(Self {
             config,
             event_receiver,
             primary_client,
-            replica_clients,
-            replica_synced_hashes,
+            replicas,
         })
     }
 
@@ -189,11 +290,12 @@ impl Daemon {
         info!("Authenticating clients...");
         self.ensure_primary_session().await?;
 
-        for (replica, replica_conf) in self.replica_clients.iter_mut().zip(&self.config.replicas) {
-            if let Err(e) = replica.authenticate(&replica_conf.password).await {
+        let primary_password = replica_password_fallback(&self.config);
+        for replica in &mut self.replicas {
+            if let Err(e) = replica.authenticate(primary_password).await {
                 warn!(
-                    target = %replica.identifier(),
-                    error = %e,
+                    target = %replica.client.identifier(),
+                    error = %format!("{e:#}"),
                     "Failed to authenticate replica node client. Retrying on its next sync",
                 );
             }
@@ -215,10 +317,10 @@ impl Daemon {
             );
         }
 
-        for replica in &mut self.replica_clients {
-            if let Err(e) = replica.invalidate_session().await {
+        for replica in &mut self.replicas {
+            if let Err(e) = replica.client.invalidate_session().await {
                 error!(
-                    target = %replica.identifier(),
+                    target = %replica.client.identifier(),
                     error = %e,
                     "Failed to invalidate replica session",
                 );
@@ -230,7 +332,9 @@ impl Daemon {
     ///
     /// Returns an error if the primary could not be read or any replica failed.
     pub async fn run_once(&mut self) -> anyhow::Result<()> {
-        self.replica_synced_hashes.fill(None);
+        for replica in &mut self.replicas {
+            replica.synced_hash = None;
+        }
         self.sync_stale_replicas().await
     }
 
@@ -260,7 +364,9 @@ impl Daemon {
             self.authenticate_on_startup().await?;
             // Without a forced sync, assume the replicas already match the primary's current state.
             let initial_hash = self.calculate_global_state_hash().await;
-            self.replica_synced_hashes.fill(Some(initial_hash));
+            for replica in &mut self.replicas {
+                replica.synced_hash = Some(initial_hash.clone());
+            }
         }
 
         loop {
@@ -301,10 +407,10 @@ impl Daemon {
     async fn sync_stale_replicas(&mut self) -> anyhow::Result<()> {
         let current_hash = self.calculate_global_state_hash().await;
         let stale: Vec<usize> = self
-            .replica_synced_hashes
+            .replicas
             .iter()
             .enumerate()
-            .filter(|(_, synced)| synced.as_deref() != Some(current_hash.as_str()))
+            .filter(|(_, replica)| replica.synced_hash.as_deref() != Some(current_hash.as_str()))
             .map(|(index, _)| index)
             .collect();
 
@@ -322,7 +428,7 @@ impl Daemon {
         info!(
             mode = %sync_mode,
             stale = stale.len(),
-            replicas = self.replica_clients.len(),
+            replicas = self.replicas.len(),
             "Initializing sync",
         );
 
@@ -350,19 +456,25 @@ impl Daemon {
 
         let sync_opts = self.config.get_teleporter_import_options();
         let run_gravity = self.config.sync.run_gravity;
+        let primary_password = replica_password_fallback(&self.config);
         let mut failed = 0;
 
         for &index in &stale {
-            let replica = &mut self.replica_clients[index];
-            let password = &self.config.replicas[index].password;
+            let replica = &mut self.replicas[index];
 
-            match Self::sync_replica(replica, password, archive.clone(), &sync_opts, run_gravity)
-                .await
+            match Self::sync_replica(
+                replica,
+                primary_password,
+                archive.clone(),
+                &sync_opts,
+                run_gravity,
+            )
+            .await
             {
-                Ok(()) => self.replica_synced_hashes[index] = Some(current_hash.clone()),
+                Ok(()) => replica.synced_hash = Some(current_hash.clone()),
                 Err(e) => {
                     error!(
-                        target = %replica.identifier(),
+                        target = %replica.client.identifier(),
                         error = %format!("{e:#}"),
                         "Replica sync failed",
                     );
@@ -384,19 +496,16 @@ impl Daemon {
     /// Brings one replica up to date: authenticates if needed, uploads the teleporter archive and
     /// optionally runs gravity. Any failed step fails the whole replica, so it is retried.
     async fn sync_replica(
-        replica: &mut ApiClient<Replica>,
-        password: &str,
+        node: &mut ReplicaNode,
+        primary_password: Option<&str>,
         archive: Bytes,
         sync_opts: &TeleporterImportOptions,
         run_gravity: bool,
     ) -> anyhow::Result<()> {
-        if replica.is_session_expired() {
-            debug!(target = %replica.identifier(), "Authenticating replica node client");
-            replica
-                .authenticate(password)
-                .await
-                .context("Failed to authenticate replica node client")?;
+        if node.client.is_session_expired() {
+            node.authenticate(primary_password).await?;
         }
+        let replica = &mut node.client;
 
         info!(target = %replica.identifier(), "Uploading teleporter archive bundle");
         if let Err(e) = replica.upload_teleporter_archive(archive, sync_opts).await {
@@ -467,6 +576,29 @@ mod tests {
     }
 
     #[test]
+    fn password_candidates_offer_primary_password_only_as_fallback() {
+        // Config sync disabled: only the replica's own password.
+        assert_eq!(password_candidates("own", None, false), [("own", false)]);
+        assert_eq!(password_candidates("own", None, true), [("own", false)]);
+
+        // Same password on both nodes: no duplicate attempt.
+        assert_eq!(
+            password_candidates("same", Some("same"), true),
+            [("same", false)]
+        );
+
+        // Own password first, unless the primary's worked last time.
+        assert_eq!(
+            password_candidates("own", Some("primary"), false),
+            [("own", false), ("primary", true)]
+        );
+        assert_eq!(
+            password_candidates("own", Some("primary"), true),
+            [("primary", true), ("own", false)]
+        );
+    }
+
+    #[test]
     fn retry_delay_doubles_up_to_the_cap() {
         let secs = |attempt| retry_delay(attempt).as_secs();
         assert_eq!(secs(1), ERGOSPHERE_DAEMON_RETRY_INITIAL_SECONDS);
@@ -499,7 +631,12 @@ mod tests {
         let mut daemon = offline_daemon(rx);
 
         assert!(daemon.run_once().await.is_err());
-        assert!(daemon.replica_synced_hashes.iter().all(Option::is_none));
+        assert!(
+            daemon
+                .replicas
+                .iter()
+                .all(|replica| replica.synced_hash.is_none())
+        );
     }
 
     #[tokio::test]
