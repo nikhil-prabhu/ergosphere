@@ -19,7 +19,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 use crate::args::{CliArgs, Commands};
 use crate::config::AppConfig;
 use crate::consts::{ERGOSPHERE_EXIT_CONFIG, ERGOSPHERE_VERSION};
-use crate::daemon::Daemon;
+use crate::daemon::{Daemon, StateFileError};
 use crate::watcher::Watcher;
 
 mod api;
@@ -253,6 +253,10 @@ async fn main() -> ExitCode {
             error = ?err,
             "Fatal",
         );
+        // An unreadable Pi-hole directory is a setup problem: restarting won't fix it.
+        if err.downcast_ref::<StateFileError>().is_some() {
+            return ExitCode::from(ERGOSPHERE_EXIT_CONFIG);
+        }
         return ExitCode::FAILURE;
     }
 

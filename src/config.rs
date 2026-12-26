@@ -338,12 +338,14 @@ impl AppConfig {
             .set_default("sync.gravity.client", true)?
             .set_default("sync.gravity.client_by_group", true)?;
 
-        if let Some(path) = &config_file {
-            builder = builder.add_source(File::from(path.clone()));
-        }
-
-        // Local override in dev profile (helpful for dev testing)
-        if let Some(path) = &local_dev_config {
+        for path in config_file.iter().chain(&local_dev_config) {
+            // The `config` crate's read error doesn't say which file it was.
+            if let Err(e) = std::fs::File::open(path) {
+                return Err(ConfigError::Message(format!(
+                    "Cannot read {}: {e}",
+                    path.display()
+                )));
+            }
             builder = builder.add_source(File::from(path.clone()));
         }
 

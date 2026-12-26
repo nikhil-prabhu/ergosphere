@@ -8,9 +8,9 @@ Type=simple
 ExecStart=/usr/bin/ergosphere sync --daemon --force-sync
 Restart=on-failure
 RestartSec=5s
-# Exit code 78 (EX_CONFIG) means the configuration is missing or incomplete. Restarting can't help
-# until it is fixed, so don't.
-RestartPreventExitStatus=78
+# Don't restart when retrying can't help: 78 (EX_CONFIG) means the configuration is incomplete or
+# the Pi-hole files are unreadable, 216 that the pihole group below doesn't exist.
+RestartPreventExitStatus=78 216
 
 # Tell tracing-subscriber to omit terminal escape flags since journald captures plain strings
 Environment=NO_COLOR=1
@@ -24,6 +24,8 @@ ConfigurationDirectory=ergosphere
 # The config file holds the Pi-hole passwords and stays readable by root only (mode 0600). systemd
 # hands the service a private copy in $CREDENTIALS_DIRECTORY, which ergosphere reads first.
 LoadCredential=config.toml:/etc/ergosphere/config.toml
+# Pi-hole keeps gravity.db and pihole.toml readable by the pihole group only (mode 0640).
+SupplementaryGroups=pihole
 
 ProtectSystem=strict
 ProtectHome=true

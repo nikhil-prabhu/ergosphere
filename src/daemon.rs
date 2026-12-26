@@ -30,6 +30,28 @@ pub struct Daemon {
     replicas: Vec<ReplicaNode>,
 }
 
+/// The primary's state files (`pihole.toml`, `gravity.db`) exist but can't be read.
+#[derive(Debug, thiserror::Error)]
+#[error("Cannot read {path}: {source}{hint}", path = .path.display(), hint = self.hint())]
+pub struct StateFileError {
+    path: PathBuf,
+    #[source]
+    source: std::io::Error,
+}
+
+impl StateFileError {
+    fn hint(&self) -> &'static str {
+        if self.source.kind() == std::io::ErrorKind::PermissionDenied {
+            ". ergosphere needs read access to Pi-hole's gravity.db and pihole.toml, which belong \
+             to the pihole user and group with mode 0640. Give ergosphere the Pi-hole group as a \
+             supplementary group: `group_add` with the files' group ID in Docker Compose (1000 in \
+             the official Pi-hole image), `SupplementaryGroups=pihole` in systemd"
+        } else {
+            ""
+        }
+    }
+}
+
 /// A replica node and what the daemon knows about it.
 struct ReplicaNode {
     client: ApiClient<Replica>,
@@ -243,28 +265,39 @@ impl Daemon {
         })
     }
 
-    /// Reads targets and aggregates content into a deterministic hash token to detect true content drift.
-    async fn calculate_global_state_hash(&self) -> String {
+    /// Hashes the primary's state files (`pihole.toml` and `gravity.db`) to detect real changes.
+    ///
+    /// A missing file is left out of the hash. Any other read error is returned: hashing what we
+    /// can't read would give the same hash forever, and every change would be skipped as
+    /// "unchanged".
+    async fn calculate_global_state_hash(&self) -> Result<String, StateFileError> {
         use sha2::{Digest, Sha256};
 
         let watch_path = PathBuf::from(&self.config.daemon.watch_directory);
         let mut hasher = Sha256::new();
 
-        if let Ok(config_bytes) = tokio::fs::read(watch_path.join(PIHOLE_CONFIG_FILE)).await {
-            hasher.update(b"config:");
-            hasher.update(&config_bytes);
-        }
-
-        if let Ok(gravity_bytes) = tokio::fs::read(watch_path.join(PIHOLE_GRAVITY_DB)).await {
-            hasher.update(b"gravity:");
-            hasher.update(&gravity_bytes);
+        for (tag, file) in [
+            (&b"config:"[..], PIHOLE_CONFIG_FILE),
+            (b"gravity:", PIHOLE_GRAVITY_DB),
+        ] {
+            let path = watch_path.join(file);
+            match tokio::fs::read(&path).await {
+                Ok(bytes) => {
+                    hasher.update(tag);
+                    hasher.update(&bytes);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    debug!(path = %path.display(), "State file not found, leaving it out of the hash");
+                }
+                Err(source) => return Err(StateFileError { path, source }),
+            }
         }
 
         let finalize_result = hasher.finalize();
-        finalize_result
+        Ok(finalize_result
             .iter()
             .map(|byte| format!("{:02x}", byte))
-            .collect::<String>()
+            .collect::<String>())
     }
 
     /// Authenticates the primary node client, unless it already holds a live session.
@@ -336,7 +369,16 @@ impl Daemon {
         for replica in &mut self.replicas {
             replica.synced_hash = None;
         }
-        self.sync_stale_replicas().await
+        // Every replica gets synced anyway, so the hash only records what they were synced to. A
+        // one-shot sync can run where the primary's files aren't readable (e.g. another machine).
+        let current_hash = match self.calculate_global_state_hash().await {
+            Ok(hash) => hash,
+            Err(e) => {
+                debug!(error = %e, "Can't hash the primary's state files; syncing anyway");
+                String::new()
+            }
+        };
+        self.sync_replicas_behind(current_hash).await
     }
 
     /// Launches the persistent async block consumer loop.
@@ -358,13 +400,16 @@ impl Daemon {
     async fn run_event_loop(&mut self, force_sync: bool) -> anyhow::Result<()> {
         let mut retry = RetryState::default();
 
+        // Change detection depends on reading the state files, so fail now rather than skip every
+        // change as "unchanged".
+        let initial_hash = self.calculate_global_state_hash().await?;
+
         if force_sync {
             info!(force_sync = %force_sync, "Starting core event loop");
             retry.record(self.run_once().await);
         } else {
             self.authenticate_on_startup().await?;
             // Without a forced sync, assume the replicas already match the primary's current state.
-            let initial_hash = self.calculate_global_state_hash().await;
             for replica in &mut self.replicas {
                 replica.synced_hash = Some(initial_hash.clone());
             }
@@ -406,7 +451,13 @@ impl Daemon {
     /// Returns an error if the primary could not be read or any replica failed. Failed replicas
     /// stay out of date, so the next cycle picks them up again.
     async fn sync_stale_replicas(&mut self) -> anyhow::Result<()> {
-        let current_hash = self.calculate_global_state_hash().await;
+        let current_hash = self.calculate_global_state_hash().await?;
+        self.sync_replicas_behind(current_hash).await
+    }
+
+    /// Pushes the primary's current state, identified by `current_hash`, to every replica not yet
+    /// synced to it.
+    async fn sync_replicas_behind(&mut self, current_hash: String) -> anyhow::Result<()> {
         let stale: Vec<usize> = self
             .replicas
             .iter()
@@ -586,6 +637,76 @@ mod tests {
         config.replicas = vec![unreachable];
 
         Daemon::new(config, event_receiver).expect("daemon should build")
+    }
+
+    /// A fresh, empty directory for one test.
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ergosphere-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn watching(dir: &std::path::Path) -> Daemon {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut daemon = offline_daemon(rx);
+        daemon.config.daemon.watch_directory = dir.to_path_buf();
+        daemon
+    }
+
+    #[tokio::test]
+    async fn state_hash_follows_file_contents() {
+        let dir = scratch_dir("hash-contents");
+        let empty = watching(&dir).calculate_global_state_hash().await.unwrap();
+
+        std::fs::write(dir.join(PIHOLE_GRAVITY_DB), b"one").unwrap();
+        std::fs::write(dir.join(PIHOLE_CONFIG_FILE), b"config").unwrap();
+        let first = watching(&dir).calculate_global_state_hash().await.unwrap();
+        std::fs::write(dir.join(PIHOLE_GRAVITY_DB), b"two").unwrap();
+        let second = watching(&dir).calculate_global_state_hash().await.unwrap();
+
+        assert_ne!(empty, first);
+        assert_ne!(first, second);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn state_hash_reports_unreadable_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch_dir("hash-unreadable");
+        let gravity = dir.join(PIHOLE_GRAVITY_DB);
+        std::fs::write(&gravity, b"gravity").unwrap();
+        std::fs::set_permissions(&gravity, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        if std::fs::read(&gravity).is_ok() {
+            // Running as root: permissions aren't enforced, so there's nothing to test.
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+
+        let err = watching(&dir)
+            .calculate_global_state_hash()
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains(&*gravity.to_string_lossy()),
+            "got {message}"
+        );
+        assert!(
+            message.contains("group_add") && message.contains("SupplementaryGroups"),
+            "got {message}"
+        );
+
+        // Daemon mode refuses to start instead of skipping every change as "unchanged".
+        let err = watching(&dir).run(true).await.unwrap_err();
+        assert!(
+            err.downcast_ref::<StateFileError>().is_some(),
+            "got {err:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
