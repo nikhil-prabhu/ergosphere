@@ -196,10 +196,21 @@ fn no_config_file_message(candidates: &[PathBuf], error: &ConfigError) -> String
         .collect::<Vec<_>>()
         .join("\n");
 
-    format!(
-        "No configuration file found. Looked for:\n{searched}\nCreate one of these files, or \
-         configure ergosphere entirely through ERGOSPHERE_* environment variables. ({error})"
-    )
+    let env_configured =
+        std::env::vars_os().any(|(key, _)| key.to_string_lossy().starts_with("ERGOSPHERE_"));
+
+    if env_configured {
+        // The variables are the configuration here, so their error is the one to fix.
+        format!(
+            "{error}\n(No configuration file found, so only ERGOSPHERE_* environment variables \
+             were used. Looked for:\n{searched})"
+        )
+    } else {
+        format!(
+            "No configuration file found. Looked for:\n{searched}\nCreate one of these files, or \
+             configure ergosphere entirely through ERGOSPHERE_* environment variables. ({error})"
+        )
+    }
 }
 
 /// Custom deserializer for the `[[replicas]]` section of our config.
@@ -247,7 +258,24 @@ where
     }
 
     match DeReplicas::<T>::deserialize(deserializer)? {
-        DeReplicas::Map(m) => Ok(m.into_values().collect()),
+        DeReplicas::Map(m) => {
+            // Keys are the indexes as strings, so sort them as numbers: "10" comes after "2".
+            let mut indexed = m
+                .into_iter()
+                .map(|(key, replica)| {
+                    key.parse::<usize>()
+                        .map(|index| (index, replica))
+                        .map_err(|_| {
+                            Error::custom(format!(
+                                "replica index `{key}` is not a number (expected e.g. \
+                                 ERGOSPHERE_REPLICAS__0__URL)"
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            indexed.sort_by_key(|(index, _)| *index);
+            Ok(indexed.into_iter().map(|(_, replica)| replica).collect())
+        }
         DeReplicas::Vec(v) => Ok(v),
         DeReplicas::Json(s) => from_str(&s).map_err(Error::custom),
     }
@@ -469,6 +497,49 @@ mod tests {
         };
         let err = no_replicas.validate(None).unwrap_err().to_string();
         assert!(err.contains("at least one [[replicas]] entry"), "got {err}");
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ReplicasOnly {
+        #[serde(deserialize_with = "de_replicas")]
+        replicas: Vec<NodeSettings>,
+    }
+
+    fn replica_urls(json: &str) -> Result<Vec<String>, serde_json::Error> {
+        let parsed: ReplicasOnly = serde_json::from_str(json)?;
+        Ok(parsed.replicas.into_iter().map(|r| r.url).collect())
+    }
+
+    #[test]
+    fn index_style_replicas_keep_numeric_order() {
+        // What the `config` crate builds from ERGOSPHERE_REPLICAS__<N>__URL variables.
+        let entries: Vec<String> = [10, 2, 0, 1, 11]
+            .iter()
+            .map(|i| format!(r#""{i}": {{"url": "r{i}", "password": ""}}"#))
+            .collect();
+        let json = format!(r#"{{"replicas": {{{}}}}}"#, entries.join(","));
+
+        assert_eq!(
+            replica_urls(&json).unwrap(),
+            ["r0", "r1", "r2", "r10", "r11"]
+        );
+    }
+
+    #[test]
+    fn index_style_replicas_reject_non_numeric_keys() {
+        let err = replica_urls(r#"{"replicas": {"first": {"url": "r", "password": ""}}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("first"), "got {err}");
+    }
+
+    #[test]
+    fn array_and_json_string_replicas_keep_their_order() {
+        let array = r#"{"replicas": [{"url": "a", "password": ""}, {"url": "b", "password": ""}]}"#;
+        assert_eq!(replica_urls(array).unwrap(), ["a", "b"]);
+
+        let json_string = r#"{"replicas": "[{\"url\": \"a\", \"password\": \"\"}, {\"url\": \"b\", \"password\": \"\"}]"}"#;
+        assert_eq!(replica_urls(json_string).unwrap(), ["a", "b"]);
     }
 
     #[test]
