@@ -41,11 +41,12 @@
 //! client_by_group = true
 //! ```
 
-use std::collections::BTreeMap;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
-use config::{Config, ConfigError, Environment, File};
-use serde::de::{DeserializeOwned, Error};
+use config::builder::DefaultState;
+use config::{Config, ConfigBuilder, ConfigError, Environment, File};
+use serde::de::{DeserializeOwned, Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::from_str;
 use smart_default::SmartDefault;
@@ -213,72 +214,162 @@ fn no_config_file_message(candidates: &[PathBuf], error: &ConfigError) -> String
     }
 }
 
+/// Adds the `ERGOSPHERE_*` environment variables on top of `builder`.
+///
+/// `ERGOSPHERE_REPLICAS__<N>__<FIELD>` variables become overrides of `replicas[N].<field>`. Given to
+/// the `config` crate as a normal environment source, they would form a table that *replaces* the
+/// config file's `[[replicas]]` array instead of merging into it, so overriding one field (e.g. a
+/// password) would drop the rest of that replica's settings.
+fn add_environment(
+    mut builder: ConfigBuilder<DefaultState>,
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> Result<ConfigBuilder<DefaultState>, ConfigError> {
+    const REPLICA_PREFIX: &str = "ERGOSPHERE_REPLICAS__";
+
+    let mut others = config::Map::new();
+    let mut replica_fields = Vec::new();
+    for (key, value) in vars {
+        // Environment variable names are matched case-insensitively, like the `config` crate does.
+        if !key.to_ascii_uppercase().starts_with(REPLICA_PREFIX) {
+            others.insert(key, value);
+            continue;
+        }
+        let rest = &key[REPLICA_PREFIX.len()..];
+
+        let Some((index, field)) = rest.split_once("__") else {
+            return Err(ConfigError::Message(format!(
+                "{key}: expected {REPLICA_PREFIX}<index>__<field>, e.g. {REPLICA_PREFIX}0__URL"
+            )));
+        };
+        let index: usize = index.parse().map_err(|_| {
+            ConfigError::Message(format!(
+                "{key}: replica index `{index}` is not a number (expected e.g. \
+                 {REPLICA_PREFIX}0__URL)"
+            ))
+        })?;
+        replica_fields.push((index, field.to_ascii_lowercase(), value));
+    }
+
+    let whole_list = others
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case("ERGOSPHERE_REPLICAS"));
+    if whole_list && !replica_fields.is_empty() {
+        return Err(ConfigError::Message(format!(
+            "Set either ERGOSPHERE_REPLICAS (the whole list as JSON) or \
+             {REPLICA_PREFIX}<index>__<field> variables, not both"
+        )));
+    }
+
+    builder = builder.add_source(
+        Environment::with_prefix("ERGOSPHERE")
+            .prefix_separator("_")
+            .separator("__")
+            .source(Some(others)),
+    );
+
+    // Lower indexes first, so the list grows in order.
+    replica_fields.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    for (index, field, value) in replica_fields {
+        builder = builder.set_override(format!("replicas[{index}].{field}"), value)?;
+    }
+    Ok(builder)
+}
+
+/// Reads the replica list in any of the shapes described on [`de_replicas`].
+///
+/// Each shape is handled explicitly (rather than through an untagged enum) so that an error in one
+/// replica, e.g. a missing `url`, is reported as such instead of "did not match any variant".
+struct ReplicasVisitor<T>(PhantomData<T>);
+
+impl<'de, T: DeserializeOwned> Visitor<'de> for ReplicasVisitor<T> {
+    type Value = Vec<T>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a list of replicas, a map of replica indexes, or a JSON string")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut replicas = Vec::new();
+        loop {
+            let index = replicas.len();
+            // An empty slot means index variables skipped a number, e.g. only replica 0 in the file
+            // and ERGOSPHERE_REPLICAS__2__* in the environment.
+            match seq.next_element::<Option<T>>() {
+                Ok(Some(Some(replica))) => replicas.push(replica),
+                Ok(Some(None)) => {
+                    return Err(A::Error::custom(format!(
+                        "replica {index} is not set: replica indexes must be consecutive from 0 \
+                         (set ERGOSPHERE_REPLICAS__{index}__URL etc., or renumber the later ones)"
+                    )));
+                }
+                Ok(None) => return Ok(replicas),
+                Err(e) => return Err(A::Error::custom(format!("replica {index}: {e}"))),
+            }
+        }
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut indexed = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let index: usize = key.parse().map_err(|_| {
+                A::Error::custom(format!(
+                    "replica index `{key}` is not a number (expected e.g. \
+                     ERGOSPHERE_REPLICAS__0__URL)"
+                ))
+            })?;
+            let replica = map
+                .next_value::<T>()
+                .map_err(|e| A::Error::custom(format!("replica {index}: {e}")))?;
+            indexed.push((index, replica));
+        }
+        // Keys are the indexes as strings, so sort them as numbers: "10" comes after "2".
+        indexed.sort_by_key(|(index, _)| *index);
+        Ok(indexed.into_iter().map(|(_, replica)| replica).collect())
+    }
+
+    fn visit_str<E: Error>(self, json: &str) -> Result<Self::Value, E> {
+        from_str(json).map_err(|e| E::custom(format!("invalid JSON in ERGOSPHERE_REPLICAS: {e}")))
+    }
+}
+
 /// Custom deserializer for the `[[replicas]]` section of our config.
 ///
-/// This is required as a manual workaround because the `config` crate parses environment variable
-/// array index overrides (e.g., `REPLICAS__0__URL`) as discrete string-keyed maps rather than
-/// sequential vectors, causing a type mismatch error during standard deserialization.
+/// Accepts every way the replica list can be given:
 ///
-/// Credit for this workaround: [config-rs/issues/658#issuecomment-3807400516](https://github.com/rust-cli/config-rs/issues/658#issuecomment-3807400516)
+/// # Normal config file (Eg: TOML)
+///
+/// ```toml
+/// [[replicas]]
+/// label = "label"
+/// url = "url"
+/// password = "password"
+/// ```
+///
+/// # Index style
+///
+/// ```bash
+/// ERGOSPHERE_REPLICAS__0__LABEL=label
+/// ERGOSPHERE_REPLICAS__0__URL=url
+/// ERGOSPHERE_REPLICAS__0__PASSWORD=password
+/// ```
+///
+/// [`add_environment`] turns these into overrides of `replicas[N].<field>`, which merge into the
+/// config file's list. A string-keyed map of indexes (what the `config` crate builds from such
+/// variables on its own, see
+/// [config-rs/issues/658](https://github.com/rust-cli/config-rs/issues/658#issuecomment-3807400516))
+/// is accepted too.
+///
+/// # JSON string
+///
+/// ```bash
+/// ERGOSPHERE_REPLICAS='[{"label": "label", "url": "url", "password": "password"}]'
+/// ```
 fn de_replicas<'de, T, D>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     T: DeserializeOwned,
     D: Deserializer<'de>,
 {
-    /// Represents the possible config or environment variable value styles for the replicas config.
-    ///
-    /// # Normal config file (Eg: TOML)
-    ///
-    /// ```toml
-    /// [[replicas]]
-    /// label = "label"
-    /// url = "url"
-    /// password = "password"
-    /// ```
-    ///
-    /// # Index style
-    ///
-    /// ```bash
-    /// ERGOSPHERE_REPLICAS__0__LABEL=label
-    /// ERGOSPHERE_REPLICAS__0__URL=url
-    /// ERGOSPHERE_REPLICAS__0__PASSWORD=password
-    /// ```
-    ///
-    /// # JSON string
-    ///
-    /// ```bash
-    /// ERGOSPHERE_REPLICAS='[{"label": "label", "url": "url", "password": "password"}]'
-    /// ```
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum DeReplicas<T> {
-        Map(BTreeMap<String, T>),
-        Vec(Vec<T>),
-        Json(String),
-    }
-
-    match DeReplicas::<T>::deserialize(deserializer)? {
-        DeReplicas::Map(m) => {
-            // Keys are the indexes as strings, so sort them as numbers: "10" comes after "2".
-            let mut indexed = m
-                .into_iter()
-                .map(|(key, replica)| {
-                    key.parse::<usize>()
-                        .map(|index| (index, replica))
-                        .map_err(|_| {
-                            Error::custom(format!(
-                                "replica index `{key}` is not a number (expected e.g. \
-                                 ERGOSPHERE_REPLICAS__0__URL)"
-                            ))
-                        })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            indexed.sort_by_key(|(index, _)| *index);
-            Ok(indexed.into_iter().map(|(_, replica)| replica).collect())
-        }
-        DeReplicas::Vec(v) => Ok(v),
-        DeReplicas::Json(s) => from_str(&s).map_err(Error::custom),
-    }
+    deserializer.deserialize_any(ReplicasVisitor(PhantomData))
 }
 
 impl AppConfig {
@@ -349,11 +440,7 @@ impl AppConfig {
             builder = builder.add_source(File::from(path.clone()));
         }
 
-        builder = builder.add_source(
-            Environment::with_prefix("ERGOSPHERE")
-                .prefix_separator("_")
-                .separator("__"),
-        );
+        builder = add_environment(builder, std::env::vars())?;
 
         let source = local_dev_config.as_deref().or(config_file.as_deref());
         let mut loaded_conf: Self = match builder.build().and_then(Config::try_deserialize) {
@@ -510,6 +597,121 @@ mod tests {
     fn replica_urls(json: &str) -> Result<Vec<String>, serde_json::Error> {
         let parsed: ReplicasOnly = serde_json::from_str(json)?;
         Ok(parsed.replicas.into_iter().map(|r| r.url).collect())
+    }
+
+    const ONE_FILE_REPLICA: &str =
+        "[[replicas]]\nlabel = \"file\"\nurl = \"http://file\"\npassword = \"file-pw\"\n";
+
+    /// Loads only the replicas, from an optional TOML file plus environment variables.
+    fn load_replicas(file: &str, vars: &[(&str, &str)]) -> Result<Vec<NodeSettings>, String> {
+        let builder =
+            Config::builder().add_source(config::File::from_str(file, config::FileFormat::Toml));
+        let vars = vars.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        add_environment(builder, vars)
+            .and_then(|builder| builder.build())
+            .and_then(|built| built.try_deserialize::<ReplicasOnly>())
+            .map(|parsed| parsed.replicas)
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn env_overrides_one_field_of_a_file_replica() {
+        let replicas = load_replicas(
+            ONE_FILE_REPLICA,
+            &[("ERGOSPHERE_REPLICAS__0__PASSWORD", "env-pw")],
+        )
+        .unwrap();
+        assert_eq!(replicas.len(), 1);
+        assert_eq!(replicas[0].label.as_deref(), Some("file"));
+        assert_eq!(replicas[0].url, "http://file");
+        assert_eq!(replicas[0].password, "env-pw");
+    }
+
+    #[test]
+    fn env_adds_a_replica_after_the_file_ones() {
+        let replicas = load_replicas(
+            ONE_FILE_REPLICA,
+            &[
+                ("ERGOSPHERE_REPLICAS__1__URL", "http://env"),
+                ("ERGOSPHERE_REPLICAS__1__PASSWORD", "env-pw"),
+            ],
+        )
+        .unwrap();
+        let urls: Vec<_> = replicas.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(urls, ["http://file", "http://env"]);
+    }
+
+    #[test]
+    fn env_only_replicas_in_numeric_order() {
+        let vars: Vec<(String, String)> = (0..12)
+            .rev()
+            .flat_map(|i| {
+                [
+                    (format!("ERGOSPHERE_REPLICAS__{i}__URL"), format!("r{i}")),
+                    (format!("ERGOSPHERE_REPLICAS__{i}__PASSWORD"), String::new()),
+                ]
+            })
+            .collect();
+        let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+
+        let urls: Vec<_> = load_replicas("", &vars)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.url)
+            .collect();
+        let expected: Vec<_> = (0..12).map(|i| format!("r{i}")).collect();
+        assert_eq!(urls, expected);
+    }
+
+    #[test]
+    fn env_replica_errors_name_the_problem() {
+        let missing =
+            load_replicas("", &[("ERGOSPHERE_REPLICAS__0__URL", "http://env")]).unwrap_err();
+        assert!(
+            missing.contains("replica 0") && missing.contains("password"),
+            "got {missing}"
+        );
+
+        let gap = load_replicas(
+            ONE_FILE_REPLICA,
+            &[
+                ("ERGOSPHERE_REPLICAS__2__URL", "http://env"),
+                ("ERGOSPHERE_REPLICAS__2__PASSWORD", ""),
+            ],
+        )
+        .unwrap_err();
+        assert!(gap.contains("replica 1"), "got {gap}");
+
+        let bad_index =
+            load_replicas("", &[("ERGOSPHERE_REPLICAS__first__URL", "http://env")]).unwrap_err();
+        assert!(
+            bad_index.contains("`first` is not a number"),
+            "got {bad_index}"
+        );
+
+        let both = load_replicas(
+            "",
+            &[
+                ("ERGOSPHERE_REPLICAS", "[]"),
+                ("ERGOSPHERE_REPLICAS__0__URL", "http://env"),
+            ],
+        )
+        .unwrap_err();
+        assert!(both.contains("not both"), "got {both}");
+    }
+
+    #[test]
+    fn env_json_list_replaces_the_file_list() {
+        let replicas = load_replicas(
+            ONE_FILE_REPLICA,
+            &[(
+                "ERGOSPHERE_REPLICAS",
+                r#"[{"url": "http://json", "password": ""}]"#,
+            )],
+        )
+        .unwrap();
+        let urls: Vec<_> = replicas.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(urls, ["http://json"]);
     }
 
     #[test]
